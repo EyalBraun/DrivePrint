@@ -4,19 +4,18 @@ __pycache__/
 *$py.class
 
 # Recorded telemetry data and generated model/graph artifacts
-poc/Data/*.csv
-poc/*.png
-poc/*.pkl
+sim/Data/
+sim/*.png
+sim/*.pkl
+firmware/Data/
+firmware/*.png
+firmware/*.pkl
 *.png
 
-# Documentation images (excluded from public PoC repo)
+# Local documentation image drafts
 docs/
 
-# ESP32 / PlatformIO hardware firmware (excluded from public ML PoC repo)
+# PlatformIO & IDE local build caches
 .pio/
 .vscode/
-src/
-include/
-lib/
-platformio.ini
 *.bak
