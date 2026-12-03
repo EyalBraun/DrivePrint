@@ -4,7 +4,7 @@
 // Compact Neural Network (MLP) + StandardScaler Weights for ESP32 Real-Time Guard
 // ============================================================================
 
-namespace MinasWeights {
+namespace DrivePrintWeights {
 
 constexpr const char* AUTHORIZED_DRIVER = "Eyal";
 constexpr int INPUT_DIM  = 16;
@@ -182,4 +182,4 @@ constexpr float BIASES_OUT[1] = {
     6.87173784e-01f
 };
 
-} // namespace MinasWeights
+} // namespace DrivePrintWeights

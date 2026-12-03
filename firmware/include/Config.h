@@ -3,7 +3,7 @@
 /**
  * @file Config.h
  * @brief Hardware pinout, operating mode selector, and safety parameters for the
- *        Minas ESP32-WROVER Cyber-Physical Biometric Vehicle System.
+ *        DrivePrint ESP32-WROVER Cyber-Physical Biometric Vehicle System.
  */
 
 #include <stdint.h>
@@ -23,7 +23,7 @@
 // (8 consecutive windows * 0.5s stride = 4.0 seconds of unauthorized driving)
 #define GUARD_ALARM_CONSECUTIVE_WINDOWS  8U
 
-// Custom threshold override (-1.0f = automatically use calibrated threshold from MinasModelWeights.h):
+// Custom threshold override (-1.0f = automatically use calibrated threshold from DrivePrintModelWeights.h):
 #define GUARD_CUSTOM_THRESHOLD          -1.0f
 
 // Optional active immobilization: when true, locks ESC motor to neutral while alarm is active:
@@ -92,4 +92,4 @@
 
 #define ENABLE_MOTOR_OUTPUT              true
 
-#define FIRMWARE_VERSION                 "minas-esp32-tinyml-v6"
+#define FIRMWARE_VERSION                 "driveprint-esp32-tinyml-v6"

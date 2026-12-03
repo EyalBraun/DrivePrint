@@ -1,5 +1,5 @@
 """
-Minas — Forza Data Out 20 Hz Telemetry Logger (sim/forza_logger.py)
+DrivePrint — Forza Data Out 20 Hz Telemetry Logger (sim/forza_logger.py)
 
 Captures real-time driving control inputs (throttle, brake, steering) from Forza Horizon 4/5
 or Forza Motorsport over local UDP (127.0.0.1:5000) at a strict phase-locked 20 Hz rate
@@ -31,7 +31,7 @@ def prompt_collection_metadata():
     Interactively prompts the operator for session metadata used to label and route
     the output CSV into the appropriate training or evaluation split folder.
     """
-    print("=== Minas Project: Forza 20 Hz Telemetry Logger ===")
+    print("=== DrivePrint Project: Forza 20 Hz Telemetry Logger ===")
 
     while True:
         raw_name = input("Name: ").strip()
@@ -103,7 +103,7 @@ def resolve_output_destination(base_data_dir, driver_name, is_auth, track_name, 
     if is_auth == 1:
         # Scan all existing CSV files to find the next sequential run number for this track
         pattern = re.compile(
-            rf"^minas_{re.escape(driver_name)}_Track{re.escape(track_name)}_Run(\d+)\.csv$",
+            rf"^driveprint_{re.escape(driver_name)}_Track{re.escape(track_name)}_Run(\d+)\.csv$",
             re.IGNORECASE,
         )
         existing_runs = []
@@ -113,11 +113,11 @@ def resolve_output_destination(base_data_dir, driver_name, is_auth, track_name, 
                 existing_runs.append(int(match.group(1)))
 
         run_num = max(existing_runs, default=0) + 1
-        filename = f"minas_{driver_name}_Track{track_name}_Run{run_num}.csv"
+        filename = f"driveprint_{driver_name}_Track{track_name}_Run{run_num}.csv"
         filepath = os.path.join(target_dir, filename)
     else:
         run_num = 1
-        base_filename = f"minas_{driver_name}_Track{track_name}"
+        base_filename = f"driveprint_{driver_name}_Track{track_name}"
         filepath = os.path.join(target_dir, f"{base_filename}.csv")
         # Append numeric suffix if another unauthorized guest shares the same name and track
         suffix = 2

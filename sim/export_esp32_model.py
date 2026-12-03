@@ -1,8 +1,8 @@
 """
-Minas — ESP32 TinyML Weight Exporter (sim/export_esp32_model.py)
+DrivePrint — ESP32 TinyML Weight Exporter (sim/export_esp32_model.py)
 
 Converts a trained scikit-learn MLPClassifier + StandardScaler model bundle (.pkl)
-into a self-contained C++17 header file ('firmware/include/MinasModelWeights.h')
+into a self-contained C++17 header file ('firmware/include/DrivePrintModelWeights.h')
 stored in ESP32 Flash memory (~4.4 KB), and verifies floating-point parity between
 scikit-learn's predict_proba() and the embedded single-precision forward pass.
 """
@@ -59,15 +59,15 @@ def verify_cpp_parity(nn_model, scaler, safe_scale):
 def export_model_to_esp32_header(pkl_path=None, header_out_path=None):
     """
     Exports StandardScaler statistics, MLP weights/biases, and calibrated thresholds
-    into `firmware/include/MinasModelWeights.h`.
+    into `firmware/include/DrivePrintModelWeights.h`.
     """
     script_dir = os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.dirname(script_dir)
 
     if pkl_path is None:
-        pkl_path = os.path.join(script_dir, "minas_live_model.pkl")
+        pkl_path = os.path.join(script_dir, "driveprint_live_model.pkl")
     if header_out_path is None:
-        header_out_path = os.path.join(repo_root, "firmware", "include", "MinasModelWeights.h")
+        header_out_path = os.path.join(repo_root, "firmware", "include", "DrivePrintModelWeights.h")
 
     if not os.path.isfile(pkl_path):
         raise FileNotFoundError(
@@ -106,7 +106,7 @@ def export_model_to_esp32_header(pkl_path=None, header_out_path=None):
         "// Compact Neural Network (MLP) + StandardScaler Weights for ESP32 Real-Time Guard",
         "// ============================================================================",
         "",
-        "namespace MinasWeights {",
+        "namespace DrivePrintWeights {",
         "",
         f'constexpr const char* AUTHORIZED_DRIVER = "{auth_driver}";',
         f"constexpr int INPUT_DIM  = {n_in};",
@@ -135,7 +135,7 @@ def export_model_to_esp32_header(pkl_path=None, header_out_path=None):
         "",
         format_float_array(nn_model.intercepts_[2], "BIASES_OUT"),
         "",
-        "} // namespace MinasWeights",
+        "} // namespace DrivePrintWeights",
         "",
     ]
 
@@ -160,13 +160,13 @@ def export_model_to_esp32_header(pkl_path=None, header_out_path=None):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Export trained Minas Neural Network bundle (.pkl) to ESP32 C++ header"
+        description="Export trained DrivePrint Neural Network bundle (.pkl) to ESP32 C++ header"
     )
-    parser.add_argument("--pkl", default=None, help="Path to source .pkl bundle (default: sim/minas_live_model.pkl)")
+    parser.add_argument("--pkl", default=None, help="Path to source .pkl bundle (default: sim/driveprint_live_model.pkl)")
     parser.add_argument(
         "--out",
         default=None,
-        help="Path to output C++ header (default: firmware/include/MinasModelWeights.h)",
+        help="Path to output C++ header (default: firmware/include/DrivePrintModelWeights.h)",
     )
     args = parser.parse_args()
     export_model_to_esp32_header(pkl_path=args.pkl, header_out_path=args.out)

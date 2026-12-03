@@ -1,6 +1,6 @@
 /**
  * @file main.cpp
- * @brief Main ESP32-WROVER firmware for the Minas Cyber-Physical Biometric Vehicle System.
+ * @brief Main ESP32-WROVER firmware for the DrivePrint Cyber-Physical Biometric Vehicle System.
  *
  * Supports two compile-time operating modes controlled by `DATA_COLLECTION_MODE` in `Config.h`:
  *  1. `DATA_COLLECTION_MODE == true`  : 5-minute 20 Hz MicroSD telemetry logger (6,000 samples/trial)
@@ -20,7 +20,7 @@
 #include "Config.h"
 
 #if !DATA_COLLECTION_MODE
-#include "MinasTinyML.h"
+#include "DrivePrintTinyML.h"
 #endif
 
 namespace {
@@ -158,7 +158,7 @@ void driveVehicleActuators(float normThrottle, float normBrake, float normSteeri
 // ============================================================================
 #if !DATA_COLLECTION_MODE
 
-MinasBiometricGuard biometricGuard;
+DrivePrintBiometricGuard biometricGuard;
 bool previousTriangle = false;
 
 void tickLiveGuard20Hz() {
@@ -315,7 +315,7 @@ uint32_t findMaxAuthorizedRunInDir(const char* dirPath, const char* driverName, 
     if (!dir || !dir.isDirectory()) return 0;
 
     char prefix[96];
-    snprintf(prefix, sizeof(prefix), "minas_%s_Track%c_Run", driverName, track);
+    snprintf(prefix, sizeof(prefix), "driveprint_%s_Track%c_Run", driverName, track);
     const size_t prefixLen = strlen(prefix);
 
     File entry = dir.openNextFile();
@@ -352,13 +352,13 @@ String buildSessionFilePath(uint32_t& outRunNumber) {
 
         outRunNumber = highest + 1;
         char pathBuf[192];
-        snprintf(pathBuf, sizeof(pathBuf), "%s/minas_%s_Track%c_Run%lu.csv",
+        snprintf(pathBuf, sizeof(pathBuf), "%s/driveprint_%s_Track%c_Run%lu.csv",
                  targetDir.c_str(), SESSION_DRIVER_NAME, track, static_cast<unsigned long>(outRunNumber));
         return String(pathBuf);
     } else {
         outRunNumber = 1;
         char baseBuf[160];
-        snprintf(baseBuf, sizeof(baseBuf), "%s/minas_%s_Track%c",
+        snprintf(baseBuf, sizeof(baseBuf), "%s/driveprint_%s_Track%c",
                  targetDir.c_str(), SESSION_DRIVER_NAME, track);
 
         String candidate = String(baseBuf) + ".csv";
@@ -575,7 +575,7 @@ void setup() {
     applyFailsafe();
 
     Serial.println("\n================================================================");
-    Serial.println("=== Minas Cyber-Physical Biometric Vehicle System (ESP32)    ===");
+    Serial.println("=== DrivePrint Cyber-Physical Biometric Vehicle System (ESP32) ===");
     Serial.println("================================================================");
     Serial.println("[ESC] Arming ESC at neutral (1500 us) for 2 seconds...");
     delay(2000);
@@ -585,7 +585,7 @@ void setup() {
     xTaskCreatePinnedToCore(alarmBuzzerTask, "AlarmBuzzer", 2048, nullptr, 1, nullptr, 0);
 
     Serial.println("[MODE] >>> LIVE BIOMETRIC TINYML GUARD ACTIVE <<<");
-    Serial.printf("  - Authorized Owner      : %s\n", MinasWeights::AUTHORIZED_DRIVER);
+    Serial.printf("  - Authorized Owner      : %s\n", DrivePrintWeights::AUTHORIZED_DRIVER);
     Serial.printf("  - Decision Threshold    : %.2f\n", biometricGuard.threshold());
     Serial.printf("  - Alarm Trigger Streak  : %u consecutive windows (%.1f seconds)\n",
                   GUARD_ALARM_CONSECUTIVE_WINDOWS,

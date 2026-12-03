@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file MinasTinyML.h
+ * @file DrivePrintTinyML.h
  * @brief Self-contained embedded C++17 Behavioral Biometric Inference Engine for ESP32.
  *
  * Mirrors `sim/train_model.py` and `sim/live_guard.py` 1-to-1:
@@ -17,11 +17,11 @@
 #include <stdint.h>
 #include <algorithm>
 #include "Config.h"
-#include "MinasModelWeights.h"
+#include "DrivePrintModelWeights.h"
 
 // Compile-time invariants ensuring exported weights match embedded feature extraction
-static_assert(MinasWeights::INPUT_DIM == 16,
-              "MinasWeights::INPUT_DIM must equal 16 neuromotor features.");
+static_assert(DrivePrintWeights::INPUT_DIM == 16,
+              "DrivePrintWeights::INPUT_DIM must equal 16 neuromotor features.");
 static_assert(GUARD_ALARM_CONSECUTIVE_WINDOWS >= 1U,
               "GUARD_ALARM_CONSECUTIVE_WINDOWS must be at least 1.");
 
@@ -39,7 +39,7 @@ struct GuardEvaluationResult {
     uint32_t unauthStreak;
 };
 
-class MinasBiometricGuard {
+class DrivePrintBiometricGuard {
 public:
     static constexpr int kWindowSize = 40;   // 2.0 seconds @ 20 Hz
     static constexpr int kStrideSize = 10;   // 0.5 seconds @ 20 Hz
@@ -48,10 +48,10 @@ public:
 
     /**
      * @brief Initializes the biometric engine with either a custom decision threshold
-     *        or the calibrated threshold exported in `MinasModelWeights.h`.
+     *        or the calibrated threshold exported in `DrivePrintModelWeights.h`.
      */
     void begin(float customThreshold = -1.0f) {
-        threshold_ = (customThreshold > 0.0f) ? customThreshold : MinasWeights::CALIBRATED_THRESHOLD;
+        threshold_ = (customThreshold > 0.0f) ? customThreshold : DrivePrintWeights::CALIBRATED_THRESHOLD;
         reset();
     }
 
@@ -141,7 +141,7 @@ public:
         }
 
         // 2. Extract the 16 neuromotor behavioral features
-        float feats[MinasWeights::INPUT_DIM];
+        float feats[DrivePrintWeights::INPUT_DIM];
         extractFeatures16(th, br, st, dth, dst, maxAbsDst, feats);
 
         // 3. Execute MLP neural network forward pass
@@ -290,7 +290,7 @@ private:
      * @brief Runs StandardScaler normalization followed by the 2-hidden-layer ReLU + Sigmoid MLP.
      */
     static float forwardPassMLP(const float* rawFeats) {
-        using namespace MinasWeights;
+        using namespace DrivePrintWeights;
 
         // StandardScaler feature normalization with zero-scale protection
         float x[INPUT_DIM];

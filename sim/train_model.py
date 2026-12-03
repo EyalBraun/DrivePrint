@@ -1,5 +1,5 @@
 """
-Minas — Biometric Training & Blind Track-Invariant Evaluation Pipeline (sim/train_model.py)
+DrivePrint — Biometric Training & Blind Track-Invariant Evaluation Pipeline (sim/train_model.py)
 
 Trains a class-balanced Compact Neural Network (MLP: 16 -> 32 -> 16 -> 1) exclusively on
 Tracks A & B ("Training Data/") and evaluates driver authentication on completely unseen
@@ -251,6 +251,20 @@ def evaluate_security_metrics(y_true, y_pred):
     return bal_acc, far, frr
 
 
+def evaluate_full_metrics(y_true, y_pred):
+    """
+    Computes Overall Accuracy (%), Balanced Accuracy (%), FAR (%), FRR (%),
+    and exact confusion matrix counts (TN, FP, FN, TP).
+    """
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    total = tn + fp + fn + tp
+    overall_acc = ((tp + tn) / total) * 100.0 if total > 0 else 0.0
+    far = (fp / (fp + tn)) * 100.0 if (fp + tn) > 0 else 0.0
+    frr = (fn / (fn + tp)) * 100.0 if (fn + tp) > 0 else 0.0
+    bal_acc = 100.0 - 0.5 * (far + frr)
+    return overall_acc, bal_acc, far, frr, int(tn), int(fp), int(fn), int(tp)
+
+
 def compute_eer_and_threshold(y_true, probs):
     """
     Finds the Equal Error Rate (EER, where FAR == FRR) and its corresponding decision
@@ -494,6 +508,88 @@ def save_roc_curve_comparison(y_closed, p_closed, closed_res, y_open, p_open, op
         plt.close(fig)
 
 
+def save_confusion_matrices_figure(closed_res, open_res, locked_th, script_dir, prefix="forza"):
+    """
+    Renders and saves publication-ready side-by-side Confusion Matrices (Fig. 3)
+    for Closed-Set and Open-Set evaluation on unseen Track D, displaying both exact
+    window counts and row-normalized classification rates (1-FAR, FAR, FRR, 1-FRR).
+    """
+    domain_label = "Forza Simulation" if prefix == "forza" else "Physical ESP32 Prototype"
+    panels = [
+        ("(a) Closed-Set Evaluation (Unseen Track D)", closed_res, "Blues"),
+    ]
+    if open_res is not None:
+        panels.append(("(b) Open-Set Evaluation (Unseen Track D)", open_res, "Oranges"))
+
+    n_panels = len(panels)
+    fig, axes = plt.subplots(1, n_panels, figsize=(5.7 * n_panels, 5.1))
+    if n_panels == 1:
+        axes = [axes]
+
+    for ax, (panel_title, res, cmap_name) in zip(axes, panels):
+        tn, fp, fn, tp = res["tn"], res["fp"], res["fn"], res["tp"]
+        counts = np.array([[tn, fp], [fn, tp]], dtype=np.int32)
+        row_sums = counts.sum(axis=1, keepdims=True)
+        row_pcts = np.divide(
+            counts * 100.0,
+            row_sums,
+            out=np.zeros_like(counts, dtype=np.float64),
+            where=(row_sums > 0),
+        )
+
+        im = ax.imshow(row_pcts, interpolation="nearest", cmap=cmap_name, vmin=0.0, vmax=100.0)
+        cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        cbar.ax.set_ylabel("Row Rate (%)", fontsize=9.5)
+
+        cell_tags = [
+            [f"TN = {tn:,}\n({row_pcts[0, 0]:.1f}%)", f"FP = {fp:,}\n(FAR: {row_pcts[0, 1]:.1f}%)"],
+            [f"FN = {fn:,}\n(FRR: {row_pcts[1, 0]:.1f}%)", f"TP = {tp:,}\n({row_pcts[1, 1]:.1f}%)"],
+        ]
+        for r in range(2):
+            for c in range(2):
+                text_color = "white" if row_pcts[r, c] > 52.0 else "#111827"
+                ax.text(
+                    c,
+                    r,
+                    cell_tags[r][c],
+                    ha="center",
+                    va="center",
+                    color=text_color,
+                    fontsize=10.5,
+                    fontweight="bold",
+                )
+
+        ax.set_xticks([0, 1])
+        ax.set_xticklabels(["Rejected\n(Pred: Unauth)", "Accepted\n(Pred: Auth)"], fontsize=9.8, fontweight="bold")
+        ax.set_yticks([0, 1])
+        ax.set_yticklabels(["Unauthorized\n(True: 0)", "Authorized\n(True: 1)"], fontsize=9.8, fontweight="bold")
+        ax.set_xlabel("Model Decision", fontsize=10.5, fontweight="bold", labelpad=6)
+        ax.set_ylabel("Ground-Truth Driver", fontsize=10.5, fontweight="bold", labelpad=6)
+        ax.set_title(
+            f"{panel_title}\nAcc = {res['overall_acc']:.1f}% | Bal. Acc = {res['acc']:.1f}%",
+            fontsize=11.0,
+            fontweight="bold",
+            pad=10,
+        )
+
+    fig.suptitle(
+        f"Confusion Matrices on Unseen Track D ({domain_label}, Locked Th = {locked_th:.2f})",
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.99,
+    )
+    plt.tight_layout(rect=[0, 0, 1, 0.94])
+
+    cm_path = os.path.join(script_dir, f"{prefix}_confusion_matrices.png")
+    try:
+        plt.savefig(cm_path, dpi=300)
+        print(f"[v] Fig. 3 Confusion matrices saved as '{cm_path}'")
+    except Exception as exc:
+        print(f"[!] Could not save confusion matrices to '{cm_path}': {exc}")
+    finally:
+        plt.close(fig)
+
+
 def compute_leak_free_oof_probabilities(X_train, y_train, train_groups, n_splits=5):
     """
     Computes strictly leak-free Out-of-Fold (OOF) posterior probabilities on Training Data:
@@ -562,9 +658,9 @@ def compute_leak_free_oof_probabilities(X_train, y_train, train_groups, n_splits
     return p_oof
 
 
-def main(data_root=None, output_dir=None, prefix="forza", model_filename="minas_live_model.pkl", export_to_esp32=False):
+def main(data_root=None, output_dir=None, prefix="forza", model_filename="driveprint_live_model.pkl", export_to_esp32=False):
     print("=" * 88)
-    print("=== Minas Project: Biometric Training & Closed vs. Open Set Evaluation ===")
+    print("=== DrivePrint Project: Biometric Training & Closed vs. Open Set Evaluation ===")
     print("=" * 88)
 
     # 1. Load structured Training & Dual Evaluation datasets
@@ -630,20 +726,26 @@ def main(data_root=None, output_dir=None, prefix="forza", model_filename="minas_
 
     single_th_nn = calibrate_optimal_threshold(y_train, p_tr_nn)
 
-    print("\n" + "=" * 88)
+    print("\n" + "=" * 98)
     print(f"=== Single-Window (2.0s) Blind Evaluation (Locked Th = {single_th_nn:.2f}) ===")
-    print("=" * 88)
-    print(f"{'Evaluation Set':<30} | {'Locked Th':<10} | {'Accuracy':<10} | {'FAR (<5%)':<10} | {'FRR (<10%)'}")
-    print("-" * 88)
+    print("=" * 98)
+    print(
+        f"{'Evaluation Set':<28} | {'Locked Th':<9} | {'Accuracy':<9} | "
+        f"{'Bal. Acc':<9} | {'FAR (<5%)':<9} | {'FRR (<10%)'}"
+    )
+    print("-" * 98)
 
     eval_pairs = [("Closed Set + Authorized", y_closed, p_closed_nn)]
     if has_open:
         eval_pairs.append(("Open Set + Authorized", y_open, p_open_nn))
 
     for eval_name, y_ev, p_ev in eval_pairs:
-        acc_s, far_s, frr_s = evaluate_security_metrics(y_ev, (p_ev >= single_th_nn).astype(int))
-        print(f"{eval_name:<30} | {single_th_nn:>10.2f} | {acc_s:>8.1f}% | {far_s:>8.1f}% | {frr_s:>8.1f}%")
-    print("-" * 88)
+        ov_s, bal_s, far_s, frr_s, _, _, _, _ = evaluate_full_metrics(y_ev, (p_ev >= single_th_nn).astype(int))
+        print(
+            f"{eval_name:<28} | {single_th_nn:>9.2f} | {ov_s:>7.1f}%  | "
+            f"{bal_s:>7.1f}%  | {far_s:>7.1f}%  | {frr_s:>8.1f}%"
+        )
+    print("-" * 98)
 
     # 6. Continuous Vehicle-Level Evaluation (Rolling Consensus Buffer)
     y_roll_tr = compute_rolling_probabilities(train_groups, p_tr_nn, window=ROLLING_WINDOWS)
@@ -651,57 +753,102 @@ def main(data_root=None, output_dir=None, prefix="forza", model_filename="minas_
     train_eer, train_eer_th = compute_eer_and_threshold(y_train, y_roll_tr)
 
     y_roll_closed = compute_rolling_probabilities(closed_groups, p_closed_nn, window=ROLLING_WINDOWS)
-    acc_cl, far_cl, frr_cl = evaluate_security_metrics(y_closed, (y_roll_closed >= best_roll_th).astype(int))
+    pred_closed = (y_roll_closed >= best_roll_th).astype(int)
+    ov_cl, acc_cl, far_cl, frr_cl, tn_cl, fp_cl, fn_cl, tp_cl = evaluate_full_metrics(y_closed, pred_closed)
     eer_cl, eer_th_cl = compute_eer_and_threshold(y_closed, y_roll_closed)
     fpr_cl, tpr_cl, _ = roc_curve(y_closed, y_roll_closed)
+    auth_pct_cl = round(100.0 * float(np.sum(y_closed == 1)) / len(y_closed))
     closed_res = {
-        "acc": acc_cl, "far": far_cl, "frr": frr_cl, "th": best_roll_th,
+        "overall_acc": ov_cl, "acc": acc_cl, "far": far_cl, "frr": frr_cl, "th": best_roll_th,
         "auc": auc(fpr_cl, tpr_cl), "eer": eer_cl, "eer_th": eer_th_cl,
+        "tn": tn_cl, "fp": fp_cl, "fn": fn_cl, "tp": tp_cl,
+        "split_str": f"{auth_pct_cl}/{100 - auth_pct_cl}",
     }
 
     if has_open:
         y_roll_open = compute_rolling_probabilities(open_groups, p_open_nn, window=ROLLING_WINDOWS)
-        acc_op, far_op, frr_op = evaluate_security_metrics(y_open, (y_roll_open >= best_roll_th).astype(int))
+        pred_open = (y_roll_open >= best_roll_th).astype(int)
+        ov_op, acc_op, far_op, frr_op, tn_op, fp_op, fn_op, tp_op = evaluate_full_metrics(y_open, pred_open)
         eer_op, eer_th_op = compute_eer_and_threshold(y_open, y_roll_open)
         fpr_op, tpr_op, _ = roc_curve(y_open, y_roll_open)
+        auth_pct_op = round(100.0 * float(np.sum(y_open == 1)) / len(y_open))
         open_res = {
-            "acc": acc_op, "far": far_op, "frr": frr_op, "th": best_roll_th,
+            "overall_acc": ov_op, "acc": acc_op, "far": far_op, "frr": frr_op, "th": best_roll_th,
             "auc": auc(fpr_op, tpr_op), "eer": eer_op, "eer_th": eer_th_op,
+            "tn": tn_op, "fp": fp_op, "fn": fn_op, "tp": tp_op,
+            "split_str": f"{auth_pct_op}/{100 - auth_pct_op}",
         }
     else:
         y_roll_open = None
         open_res = None
 
-    print("\n" + "=" * 108)
+    print("\n" + "=" * 118)
     print(
         f"=== Continuous Rolling Evaluation on Unseen Track D "
         f"(Locked Security Th = {best_roll_th:.2f} | Train OOF EER = {train_eer:.1f}% @ Th = {train_eer_th:.2f}) ==="
     )
-    print("=" * 108)
+    print("=" * 118)
     print(
-        f"{'Evaluation Set':<26} | {'Locked Th':<9} | {'Accuracy':<9} | "
-        f"{'FAR (<5%)':<9} | {'FRR (<10%)':<10} | {'EER (%)':<8} | {'EER Th':<7} | {'ROC-AUC'}"
+        f"{'Evaluation Set':<24} | {'Th':<5} | {'Accuracy':<9} | {'Bal. Acc':<9} | "
+        f"{'FAR (<5%)':<9} | {'FRR (<10%)':<10} | {'EER (%)':<8} | {'EER Th':<6} | {'ROC-AUC'}"
     )
-    print("-" * 108)
+    print("-" * 118)
     print(
-        f"{'Closed Set + Authorized':<26} | {best_roll_th:>9.2f} | "
+        f"{'Closed Set + Authorized':<24} | {best_roll_th:>5.2f} | {ov_cl:>7.1f}%  | "
         f"{acc_cl:>7.1f}%  | {far_cl:>7.1f}%  | {frr_cl:>8.1f}%  | "
-        f"{eer_cl:>6.1f}%  | {eer_th_cl:>7.2f} | {closed_res['auc']:>7.3f}"
+        f"{eer_cl:>6.1f}%  | {eer_th_cl:>6.2f} | {closed_res['auc']:>7.3f}"
     )
     if open_res is not None:
         print(
-            f"{'Open Set + Authorized':<26} | {best_roll_th:>9.2f} | "
+            f"{'Open Set + Authorized':<24} | {best_roll_th:>5.2f} | {open_res['overall_acc']:>7.1f}%  | "
             f"{open_res['acc']:>7.1f}%  | {open_res['far']:>7.1f}%  | {open_res['frr']:>8.1f}%  | "
-            f"{open_res['eer']:>6.1f}%  | {open_res['eer_th']:>7.2f} | {open_res['auc']:>7.3f}"
+            f"{open_res['eer']:>6.1f}%  | {open_res['eer_th']:>6.2f} | {open_res['auc']:>7.3f}"
         )
-    print("-" * 108)
+    print("-" * 118)
 
-    # 7. Save Closed vs. Open Set Comparison Figures
+    # Print formatted paper summary table + confusion matrix breakdown
+    op_acc_s = f"{open_res['overall_acc']:.1f}%" if open_res else "N/A"
+    op_bal_s = f"{open_res['acc']:.1f}%" if open_res else "N/A"
+    op_far_s = f"{open_res['far']:.1f}%" if open_res else "N/A"
+    op_frr_s = f"{open_res['frr']:.1f}%" if open_res else "N/A"
+    op_auc_s = f"{open_res['auc']:.3f}" if open_res else "N/A"
+    op_eer_s = f"{open_res['eer']:.1f}% (Th={open_res['eer_th']:.2f})" if open_res else "N/A"
+    split_note = (
+        f"Closed {closed_res['split_str']}, Open {open_res['split_str']} (Auth/Unauth)"
+        if open_res
+        else f"Closed {closed_res['split_str']} (Auth/Unauth)"
+    )
+
+    print("\n" + "=" * 108)
+    print("=== Paper Summary Table (Unseen Track D — Continuous Rolling Evaluation) ===")
+    print("=" * 108)
+    print(f"{'Metric':<30} | {'Closed-Set (Track D)':<22} | {'Open-Set (Track D)':<22} | {'Notes / Split'}")
+    print("-" * 108)
+    print(f"{'Accuracy':<30} | {f'{ov_cl:.1f}%':<22} | {op_acc_s:<22} | Overall classification rate")
+    print(f"{'Balanced Accuracy':<30} | {f'{acc_cl:.1f}%':<22} | {op_bal_s:<22} | {split_note}")
+    print(f"{'False Acceptance Rate (FAR)':<30} | {f'{far_cl:.1f}%':<22} | {op_far_s:<22} | Impostor accepted ({fp_cl}/{fp_cl + tn_cl} Closed)")
+    print(f"{'False Rejection Rate (FRR)':<30} | {f'{frr_cl:.1f}%':<22} | {op_frr_s:<22} | Owner rejected ({fn_cl}/{fn_cl + tp_cl} Auth)")
+    print(f"{'ROC-AUC':<30} | {f'{closed_res['auc']:.3f}':<22} | {op_auc_s:<22} | Threshold-independent separability")
+    print(f"{'Equal Error Rate (EER)':<30} | {f'{eer_cl:.1f}% (Th={eer_th_cl:.2f})':<22} | {op_eer_s:<22} | Operating point where FAR = FRR")
+    print("-" * 108)
+    print(
+        f"[*] Closed-Set Confusion Matrix : TN={tn_cl}, FP={fp_cl}, FN={fn_cl}, TP={tp_cl} "
+        f"(Total={tn_cl + fp_cl + fn_cl + tp_cl})"
+    )
+    if open_res is not None:
+        print(
+            f"[*] Open-Set Confusion Matrix   : TN={open_res['tn']}, FP={open_res['fp']}, "
+            f"FN={open_res['fn']}, TP={open_res['tp']} "
+            f"(Total={open_res['tn'] + open_res['fp'] + open_res['fn'] + open_res['tp']})"
+        )
+
+    # 7. Save Closed vs. Open Set Comparison Figures (Bar Chart, ROC Curve, Fig. 3 Confusion Matrices)
     if output_dir is None:
         output_dir = os.path.dirname(os.path.abspath(__file__))
     os.makedirs(output_dir, exist_ok=True)
     save_closed_vs_open_comparison_graph(closed_res, open_res, best_roll_th, output_dir, prefix=prefix)
     save_roc_curve_comparison(y_closed, y_roll_closed, closed_res, y_open, y_roll_open, open_res, output_dir, prefix=prefix)
+    save_confusion_matrices_figure(closed_res, open_res, best_roll_th, output_dir, prefix=prefix)
 
     # 8. Serialize trained live model bundle (and optionally export ESP32 C++ header)
     auth_drivers = train_df[train_df["is_authorized"] == 1]["driver_name"].unique()

@@ -1,5 +1,5 @@
 """
-Minas — Physical ESP32 RC Vehicle Model Trainer (firmware/train_esp32_model.py)
+DrivePrint — Physical ESP32 RC Vehicle Model Trainer (firmware/train_esp32_model.py)
 
 Dedicated training entrypoint for physical RC vehicle MicroSD telemetry stored inside
 'firmware/Data/' (kept completely isolated from Forza simulation logs in 'sim/Data/').
@@ -33,7 +33,7 @@ def main():
             data_root=firmware_data_dir,
             output_dir=FIRMWARE_DIR,
             prefix="esp32",
-            model_filename="minas_esp32_model.pkl",
+            model_filename="driveprint_esp32_model.pkl",
             export_to_esp32=True,
         )
     except (FileNotFoundError, ValueError) as exc:

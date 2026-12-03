@@ -1,5 +1,5 @@
 """
-Minas — Real-Time Biometric Driver Authentication Guard (sim/live_guard.py)
+DrivePrint — Real-Time Biometric Driver Authentication Guard (sim/live_guard.py)
 
 Performs continuous driver authentication every 0.5 seconds (2.0-second sliding window @ 20 Hz)
 using the trained Compact Neural Network (MLP) and StandardScaler bundle.
@@ -38,7 +38,7 @@ except ImportError:
             return ""
     Fore = Back = Style = _DummyColor()
 
-# Sampling & sliding-window constants (must match sim/train_model.py and ESP32 MinasTinyML.h)
+# Sampling & sliding-window constants (must match sim/train_model.py and ESP32 DrivePrintTinyML.h)
 SAMPLING_RATE_HZ = 20
 DT = 1.0 / SAMPLING_RATE_HZ                             # 0.05 s (50 ms)
 WINDOW_SECONDS = 2.0
@@ -52,7 +52,7 @@ def extract_single_window_features(win_array: np.ndarray) -> np.ndarray:
     """
     Extracts the 16 track-invariant neuromotor behavioral features from a single
     (40, 5) window of [throttle, brake, steering, d_throttle, d_steering].
-    Feature order is 100% identical to sim/train_model.py and firmware/include/MinasTinyML.h.
+    Feature order is 100% identical to sim/train_model.py and firmware/include/DrivePrintTinyML.h.
     """
     th = win_array[:, 0]
     br = win_array[:, 1]
@@ -83,21 +83,21 @@ def extract_single_window_features(win_array: np.ndarray) -> np.ndarray:
 
 def load_or_train_model():
     """
-    Loads the serialized Neural Network + StandardScaler bundle from 'minas_live_model.pkl'.
+    Loads the serialized Neural Network + StandardScaler bundle from 'driveprint_live_model.pkl'.
     If the bundle has not been generated yet, automatically invokes train_model.main().
     """
     script_dir = os.path.dirname(os.path.abspath(__file__))
     candidates = [
-        os.path.join(script_dir, "minas_live_model.pkl"),
-        os.path.join("sim", "minas_live_model.pkl"),
-        "minas_live_model.pkl",
+        os.path.join(script_dir, "driveprint_live_model.pkl"),
+        os.path.join("sim", "driveprint_live_model.pkl"),
+        "driveprint_live_model.pkl",
     ]
     for path in candidates:
         if os.path.isfile(path):
             print(f"[*] Loading trained model bundle from: {path}")
             return joblib.load(path)
 
-    print("[!] Model bundle 'minas_live_model.pkl' not found. Training now via train_model.py...")
+    print("[!] Model bundle 'driveprint_live_model.pkl' not found. Training now via train_model.py...")
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
     import train_model
@@ -107,7 +107,7 @@ def load_or_train_model():
         if os.path.isfile(path):
             return joblib.load(path)
 
-    raise FileNotFoundError("Could not find or generate 'minas_live_model.pkl'.")
+    raise FileNotFoundError("Could not find or generate 'driveprint_live_model.pkl'.")
 
 
 def parse_forza_udp_packet(data: bytes):
@@ -192,7 +192,7 @@ class LiveHUDWindow:
             import tkinter as tk
             self.tk = tk
             self.root = tk.Tk()
-            self.root.title(f"Minas Biometric Guard — Owner: {auth_driver_name}")
+            self.root.title(f"DrivePrint Biometric Guard — Owner: {auth_driver_name}")
             self.root.geometry("440x175+30+30")
             self.root.attributes("-topmost", True)
             self.root.configure(bg="#2b2d42")
@@ -200,7 +200,7 @@ class LiveHUDWindow:
 
             self.title_lbl = tk.Label(
                 self.root,
-                text="MINAS LIVE BIOMETRIC GUARD  [IDLE]",
+                text="DRIVEPRINT LIVE BIOMETRIC GUARD  [IDLE]",
                 font=("Segoe UI", 11, "bold"),
                 fg="#d8f3dc",
                 bg="#2b2d42",
@@ -243,20 +243,20 @@ class LiveHUDWindow:
         try:
             if state == "IDLE":
                 bg_color = "#2b2d42"
-                top_text = "MINAS LIVE BIOMETRIC GUARD  [IDLE]"
+                top_text = "DRIVEPRINT LIVE BIOMETRIC GUARD  [IDLE]"
                 status_text = "⏸ IDLE"
                 buzzer_text = "🔇 BUZZER: OFF"
                 buzzer_fg = "#adb5bd"
             elif state == "ALARM":
                 self.flash_toggle = not self.flash_toggle
                 bg_color = "#d90429" if self.flash_toggle else "#6a040f"
-                top_text = "MINAS LIVE BIOMETRIC GUARD"
+                top_text = "DRIVEPRINT LIVE BIOMETRIC GUARD"
                 status_text = "🚨 UNAUTHORIZED 🚨"
                 buzzer_text = "🔊 BUZZER: ON (BUZZING)"
                 buzzer_fg = "#ffffff"
             else:
                 bg_color = "#1b4332"
-                top_text = "MINAS LIVE BIOMETRIC GUARD"
+                top_text = "DRIVEPRINT LIVE BIOMETRIC GUARD"
                 status_text = "✔ AUTHORIZED"
                 buzzer_text = "🔇 BUZZER: OFF"
                 buzzer_fg = "#b7e4c7"
@@ -272,7 +272,7 @@ class LiveHUDWindow:
             self.enabled = False
 
 
-class MinasLiveEngine:
+class DrivePrintLiveEngine:
     """
     Stateful real-time biometric decision engine:
       - Maintains a 40-sample (2.0s) circular sliding buffer at 20 Hz
@@ -428,11 +428,11 @@ class MinasLiveEngine:
             print(f"{color} 🟢 AUTHORIZED    |  🔇 BUZZER: OFF {Style.RESET_ALL}")
 
 
-def run_live_forza_udp(engine: MinasLiveEngine, ip: str, port: int):
+def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
     """
     Listens in real time to Forza "Data Out" UDP packets (default 127.0.0.1:5000),
     drains queued OS datagrams to eliminate latency, and feeds phase-locked 20 Hz
-    samples into MinasLiveEngine.
+    samples into DrivePrintLiveEngine.
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -446,7 +446,7 @@ def run_live_forza_udp(engine: MinasLiveEngine, ip: str, port: int):
     sock.settimeout(0.5)
 
     print("=" * 92)
-    print(f"=== Minas Live Forza UDP Guard Listening on {ip}:{port} (Sampling @ 20 Hz) ===")
+    print(f"=== DrivePrint Live Forza UDP Guard Listening on {ip}:{port} (Sampling @ 20 Hz) ===")
     print(f"=== Make sure Forza 'Data Out' is ON -> IP: {ip}, Port: {port:<18} ===")
     print("=" * 92)
 
@@ -524,7 +524,7 @@ def _prepare_demo_dataframe(csv_path: str) -> pd.DataFrame:
     return df
 
 
-def _select_representative_slice(df: pd.DataFrame, engine: MinasLiveEngine, n_samples: int, pick_highest: bool) -> pd.DataFrame:
+def _select_representative_slice(df: pd.DataFrame, engine: DrivePrintLiveEngine, n_samples: int, pick_highest: bool) -> pd.DataFrame:
     """
     Selects an active driving segment of length `n_samples` from a Track D recording
     with safe index clamping for recordings of any duration.
@@ -555,7 +555,7 @@ def _select_representative_slice(df: pd.DataFrame, engine: MinasLiveEngine, n_sa
     return df.iloc[best_start : best_start + n_samples]
 
 
-def run_handover_demo(engine: MinasLiveEngine, duration_auth_sec=12.0, duration_unauth_sec=12.0, speed_multiplier=1.0):
+def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=12.0, duration_unauth_sec=12.0, speed_multiplier=1.0):
     """
     Runs a live 20 Hz driver-handover demonstration on unseen Track D:
       - Stage 1: Streams Authorized owner driving -> HUD stays GREEN (AUTHORIZED)
@@ -567,15 +567,15 @@ def run_handover_demo(engine: MinasLiveEngine, duration_auth_sec=12.0, duration_
 
     # Automatically locate an Authorized and an Unauthorized recording from unseen Track D
     auth_candidates = [
-        os.path.join(data_dir, "eval Data", "Authorized_D_data", "minas_Eyal_TrackD_Run1.csv"),
-        os.path.join(data_dir, "minas_Eyal_TrackD_Run1.csv"),
+        os.path.join(data_dir, "eval Data", "Authorized_D_data", "driveprint_Eyal_TrackD_Run1.csv"),
+        os.path.join(data_dir, "driveprint_Eyal_TrackD_Run1.csv"),
     ]
     unauth_candidates = [
-        os.path.join(data_dir, "eval Data", "Closed Set", "minas_Daniel_TrackD_Run3.csv"),
-        os.path.join(data_dir, "eval Data", "Closed Set", "minas_Rom_TrackD_Run4.csv"),
-        os.path.join(data_dir, "eval Data", "Open Set", "minas_Shira_TrackD_Run2.csv"),
-        os.path.join(data_dir, "minas_Daniel_TrackD_Run3.csv"),
-        os.path.join(data_dir, "minas_Rom_TrackD_Run4.csv"),
+        os.path.join(data_dir, "eval Data", "Closed Set", "driveprint_Daniel_TrackD_Run3.csv"),
+        os.path.join(data_dir, "eval Data", "Closed Set", "driveprint_Rom_TrackD_Run4.csv"),
+        os.path.join(data_dir, "eval Data", "Open Set", "driveprint_Shira_TrackD_Run2.csv"),
+        os.path.join(data_dir, "driveprint_Daniel_TrackD_Run3.csv"),
+        os.path.join(data_dir, "driveprint_Rom_TrackD_Run4.csv"),
     ]
     auth_file = next((f for f in auth_candidates if os.path.isfile(f)), None)
     unauth_file = next((f for f in unauth_candidates if os.path.isfile(f)), None)
@@ -606,7 +606,7 @@ def run_handover_demo(engine: MinasLiveEngine, duration_auth_sec=12.0, duration_
     slice_unauth = _select_representative_slice(df_unauth, engine, n_unauth, pick_highest=False)
 
     print("=" * 92)
-    print("=== Minas Live Simulation: Continuous Biometric Driver Authentication ===")
+    print("=== DrivePrint Live Simulation: Continuous Biometric Driver Authentication ===")
     print(f"=== Phase 1 ({duration_auth_sec:.0f}s): Authorized Driver   -> Expect GREEN (Authorized)              ===")
     print(f"=== Phase 2 ({duration_unauth_sec:.0f}s): Unauthorized Driver -> Expect RED   (Unauthorized in 4.0s!) ===")
     print("=" * 92)
@@ -655,7 +655,7 @@ def run_handover_demo(engine: MinasLiveEngine, duration_auth_sec=12.0, duration_
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Minas Real-Time Biometric Driver Authentication (Forza UDP & Live Handover Demo)"
+        description="DrivePrint Real-Time Biometric Driver Authentication (Forza UDP & Live Handover Demo)"
     )
     parser.add_argument(
         "--mode",
@@ -676,7 +676,7 @@ def main():
     args = parser.parse_args()
 
     bundle = load_or_train_model()
-    engine = MinasLiveEngine(bundle, use_gui=not args.no_gui, custom_threshold=args.threshold)
+    engine = DrivePrintLiveEngine(bundle, use_gui=not args.no_gui, custom_threshold=args.threshold)
 
     mode = args.mode
     if mode is None:
