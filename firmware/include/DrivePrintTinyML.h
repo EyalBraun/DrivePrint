@@ -7,7 +7,7 @@
  * Mirrors `sim/train_model.py` and `sim/live_guard.py` 1-to-1:
  *  - 40-sample (2.0s @ 20 Hz) circular sliding buffer, evaluated every 10 samples (0.5s).
  *  - Stationary / IDLE window detection (resets alarm streak when the vehicle is parked).
- *  - Exact extraction of 16 track-invariant neuromotor features (including population std
+ *  - Exact extraction of 16 track-invariant behavioral control features (population std
  *    and NumPy-equivalent linear-interpolated 90th percentile).
  *  - Single-precision StandardScaler + 2-hidden-layer MLP (16 -> 32 -> 16 -> 1) forward pass.
  *  - Rolling probability smoothing and consecutive-window alarm trigger with hysteresis.
@@ -21,7 +21,7 @@
 
 // Compile-time invariants ensuring exported weights match embedded feature extraction
 static_assert(DrivePrintWeights::INPUT_DIM == 16,
-              "DrivePrintWeights::INPUT_DIM must equal 16 neuromotor features.");
+              "DrivePrintWeights::INPUT_DIM must equal 16 behavioral control features.");
 static_assert(GUARD_ALARM_CONSECUTIVE_WINDOWS >= 1U,
               "GUARD_ALARM_CONSECUTIVE_WINDOWS must be at least 1.");
 
@@ -140,7 +140,7 @@ public:
             return {true, currentState_, 0.5f, 0.5f, 0};
         }
 
-        // 2. Extract the 16 neuromotor behavioral features
+        // 2. Extract the 16 track-invariant behavioral control features
         float feats[DrivePrintWeights::INPUT_DIM];
         extractFeatures16(th, br, st, dth, dst, maxAbsDst, feats);
 
@@ -216,8 +216,9 @@ private:
     }
 
     /**
-     * @brief Extracts the exact 16 behavioral biometric features in the same order
-     *        as `extract_window_features()` in `sim/train_model.py`.
+     * @brief Extracts the exact 16 behavioral control features in the same order
+     *        as `extract_window_features()` in `sim/train_model.py` and
+     *        `_window_vec_16()` in `firmware/train_esp32_model.py`.
      */
     static void extractFeatures16(const float* th, const float* br, const float* st,
                                   const float* dth, const float* dst, float maxAbsDst,
@@ -270,7 +271,7 @@ private:
 
         outFeats[0]  = computeMean(absDst, kWindowSize);          // 1. Mean abs steering rate
         outFeats[1]  = computePopStd(dst, kWindowSize, meanDst);  // 2. Steering rate std
-        outFeats[2]  = maxAbsDst;                                 // 3. Peak steering rate
+        outFeats[2]  = maxAbsDst;                                 // 3. Maximum absolute steering rate
         outFeats[3]  = static_cast<float>(reversals);             // 4. Steering direction reversals
         outFeats[4]  = computeMean(absSt, kWindowSize);           // 5. Mean abs steering angle
         outFeats[5]  = computePopStd(st, kWindowSize, meanSt);    // 6. Steering angle std

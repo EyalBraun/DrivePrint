@@ -6,7 +6,7 @@ using the trained Compact Neural Network (MLP) and StandardScaler bundle.
 Supports two live operating modes:
   1. 'forza' : Real-time UDP telemetry listener for Forza Horizon / Forza Motorsport (port 5000)
                with a floating always-on-top HUD overlay and audible unauthorized alarm.
-  2. 'demo'  : Real-time playback of an unseen Track D handover from the Authorized driver
+  2. 'demo'  : Real-time playback of an unseen Track U handover from the Authorized driver
                to an Unauthorized impostor, demonstrating 4.0-second takeover detection.
 """
 
@@ -50,7 +50,7 @@ ALARM_CONSECUTIVE_WINDOWS = 8                           # 8 consecutive strides 
 
 def extract_single_window_features(win_array: np.ndarray) -> np.ndarray:
     """
-    Extracts the 16 track-invariant neuromotor behavioral features from a single
+    Extracts the 16 track-invariant behavioral control features from a single
     (40, 5) window of [throttle, brake, steering, d_throttle, d_steering].
     Feature order is 100% identical to sim/train_model.py and firmware/include/DrivePrintTinyML.h.
     """
@@ -112,49 +112,42 @@ def load_or_train_model():
 
 def parse_forza_udp_packet(data: bytes):
     """
-    Parses a raw Forza "Data Out" UDP packet according to exact packet format:
+    Parses a raw Forza "Data Out" UDP packet using control inputs only (no speed or GPS):
       1. Forza Horizon 4/5 Dash format (324 bytes, includes 12-byte Horizon car block):
-         - Speed (m/s): float32 @ byte 256
-         - Throttle   : uint8   @ byte 315 (0..255)
-         - Brake      : uint8   @ byte 316 (0..255)
-         - Steering   : int8    @ byte 320 (-127..127)
+         - Throttle : uint8 @ byte 315 (0..255)
+         - Brake    : uint8 @ byte 316 (0..255)
+         - Steering : int8  @ byte 320 (-127..127)
       2. Forza Motorsport Dash format (311 bytes):
-         - Speed (m/s): float32 @ byte 244
-         - Throttle   : uint8   @ byte 303
-         - Brake      : uint8   @ byte 304
-         - Steering   : int8    @ byte 308
+         - Throttle : uint8 @ byte 303
+         - Brake    : uint8 @ byte 304
+         - Steering : int8  @ byte 308
     """
     n = len(data)
     if n < 311:
-        return False, 0.0, 0.0, 0.0, 0.0
+        return False, 0.0, 0.0, 0.0
 
     is_race_on = struct.unpack_from("<i", data, 0)[0] == 1
 
     # When the game is paused or in menus, zero all telemetry so the guard enters IDLE cleanly
     if not is_race_on:
-        return False, 0.0, 0.0, 0.0, 0.0
+        return False, 0.0, 0.0, 0.0
 
     if n >= 324:
         # Forza Horizon Dash packet (324 bytes)
         raw_accel = data[315]
         raw_brake = data[316]
         raw_steer = struct.unpack_from("<b", data, 320)[0]
-        speed_mps = abs(struct.unpack_from("<f", data, 256)[0])
     else:
         # Forza Motorsport Dash packet (311 bytes)
         raw_accel = data[303]
         raw_brake = data[304]
         raw_steer = struct.unpack_from("<b", data, 308)[0]
-        speed_mps = abs(struct.unpack_from("<f", data, 244)[0])
-
-    if not np.isfinite(speed_mps):
-        speed_mps = 0.0
 
     throttle = round(float(np.clip(raw_accel / 255.0, 0.0, 1.0)), 4)
     brake = round(float(np.clip(raw_brake / 255.0, 0.0, 1.0)), 4)
     steering = round(float(np.clip(raw_steer / 127.0, -1.0, 1.0)), 4)
 
-    return True, throttle, brake, steering, float(speed_mps)
+    return True, throttle, brake, steering
 
 
 def trigger_alarm_beep(async_beep=True):
@@ -183,7 +176,7 @@ class LiveHUDWindow:
     Shows current authentication state (IDLE, AUTHORIZED in green, or flashing UNAUTHORIZED in red)
     along with live buzzer status. Falls back gracefully to terminal-only mode if Tkinter is unavailable.
     """
-    def __init__(self, auth_driver_name="Eyal", threshold=0.50):
+    def __init__(self, auth_driver_name="Owner", threshold=0.50):
         self.auth_driver_name = auth_driver_name
         self.threshold = threshold
         self.enabled = False
@@ -285,7 +278,7 @@ class DrivePrintLiveEngine:
         self.nn_model = bundle["nn_model"]
         self.active_model = self.nn_model
         self.scaler = bundle["scaler"]
-        self.auth_driver = bundle.get("authorized_driver", "Eyal")
+        self.auth_driver = bundle.get("authorized_driver", "Owner")
 
         # Load calibrated threshold from training bundle unless overridden via CLI
         default_th = float(bundle.get("threshold_nn", 0.50))
@@ -309,12 +302,11 @@ class DrivePrintLiveEngine:
         steering: float,
         d_th=None,
         d_st=None,
-        sim_tag="",
-        speed_mps=None,
     ):
         """
-        Ingests one 20 Hz telemetry sample, updates control derivatives and the circular
-        buffer, and runs Neural Network inference every STRIDE_SIZE (10) samples.
+        Ingests one 20 Hz control-only telemetry sample, updates control derivatives and the
+        circular buffer, and runs Neural Network inference every STRIDE_SIZE (10) samples.
+        Matches firmware/include/DrivePrintTinyML.h 1-to-1 (zero speed or GPS sensors).
         """
         if not self.has_prev:
             d_throttle = 0.0 if d_th is None else float(d_th)
@@ -327,25 +319,6 @@ class DrivePrintLiveEngine:
         self.prev_th = throttle
         self.prev_st = steering
 
-        # Immediate stationary / paused check when vehicle speed is near zero and controls are released
-        car_stopped_in_game = (
-            (speed_mps is not None)
-            and (speed_mps < 0.8)
-            and (throttle < 0.02)
-            and (abs(steering) < 0.03)
-        )
-        if car_stopped_in_game:
-            self.unauth_counter = 0
-            self.prob_history.clear()
-            self.has_prev = False
-            if self.hud:
-                self.hud.update_view("IDLE")
-            self.samples_since_eval += 1
-            if self.samples_since_eval >= STRIDE_SIZE:
-                self.samples_since_eval = 0
-                self.print_terminal_status("IDLE")
-            return "IDLE", 0.5, 0
-
         # Append normalized sample to 40-sample (2.0s) circular window
         self.buffer.append([throttle, brake, steering, d_throttle, d_steering])
         self.samples_since_eval += 1
@@ -353,7 +326,7 @@ class DrivePrintLiveEngine:
         # Wait until the initial 2.0-second window is populated
         if len(self.buffer) < WINDOW_SIZE:
             if self.hud:
-                self.hud.update_view("AUTHORIZED")
+                self.hud.update_view("IDLE")
             return None
 
         # Evaluate biometric signature every 0.5 seconds (10 samples)
@@ -361,7 +334,7 @@ class DrivePrintLiveEngine:
             self.samples_since_eval = 0
             win_arr = np.array(self.buffer, dtype=np.float32)
 
-            # Secondary IDLE check when all driving controls remain inactive over the full 2.0s window
+            # Control-only IDLE check matching firmware/include/DrivePrintTinyML.h
             is_idle_controls = (
                 (np.max(win_arr[:, 0]) < 0.02)
                 and (np.max(win_arr[:, 1]) < 0.02)
@@ -371,7 +344,6 @@ class DrivePrintLiveEngine:
             if is_idle_controls:
                 self.unauth_counter = 0
                 self.prob_history.clear()
-                self.has_prev = False
                 state = "IDLE"
                 self.print_terminal_status(state)
                 if self.hud:
@@ -491,8 +463,8 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
             if now - next_sample_time > DT:
                 next_sample_time = now
 
-            _, th, br, st, speed_mps = parse_forza_udp_packet(latest_data)
-            engine.push_sample(th, br, st, sim_tag="LIVE FORZA", speed_mps=speed_mps)
+            _, th, br, st = parse_forza_udp_packet(latest_data)
+            engine.push_sample(th, br, st)
 
     except KeyboardInterrupt:
         print("\n[*] Stopping Live Forza Guard.")
@@ -524,65 +496,57 @@ def _prepare_demo_dataframe(csv_path: str) -> pd.DataFrame:
     return df
 
 
-def _select_representative_slice(df: pd.DataFrame, engine: DrivePrintLiveEngine, n_samples: int, pick_highest: bool) -> pd.DataFrame:
+def _select_first_active_slice(df: pd.DataFrame, n_samples: int) -> pd.DataFrame:
     """
-    Selects an active driving segment of length `n_samples` from a Track D recording
-    with safe index clamping for recordings of any duration.
+    Selects the first contiguous active driving segment of length `n_samples`
+    using control-only idle filtering (strictly model-free, zero cherry-picking).
     """
     total_rows = len(df)
     if total_rows <= n_samples or total_rows < WINDOW_SIZE:
         return df.iloc[: min(total_rows, n_samples)]
 
-    max_start = total_rows - max(n_samples, WINDOW_SIZE)
-    start_offset = min(120, max_start)
-    search_end = min(max_start + 1, 2000 if pick_highest else max_start + 1)
-    step = 40 if pick_highest else 80
+    vals = df[["throttle", "brake", "steering", "d_throttle", "d_steering"]].values
+    for start in range(0, total_rows - n_samples + 1, STRIDE_SIZE):
+        seg = vals[start : start + n_samples]
+        has_idle = False
+        for w0 in range(0, n_samples - WINDOW_SIZE + 1, STRIDE_SIZE):
+            w = seg[w0 : w0 + WINDOW_SIZE]
+            if (
+                np.max(w[:, 0]) < 0.02
+                and np.max(w[:, 1]) < 0.02
+                and np.max(np.abs(w[:, 2])) < 0.03
+                and np.max(np.abs(w[:, 4])) < 0.05
+            ):
+                has_idle = True
+                break
+        if not has_idle:
+            return df.iloc[start : start + n_samples]
 
-    best_start = min(160 if pick_highest else 400, max_start)
-    best_prob = -1.0 if pick_highest else 2.0
-    class_idx = list(engine.active_model.classes_).index(1)
-
-    for cand_idx in range(start_offset, search_end, step):
-        win = df.iloc[cand_idx : cand_idx + WINDOW_SIZE][
-            ["throttle", "brake", "steering", "d_throttle", "d_steering"]
-        ].values
-        feats = engine.scaler.transform(extract_single_window_features(win))
-        prob = float(engine.active_model.predict_proba(feats)[0, class_idx])
-        if (pick_highest and prob > best_prob) or ((not pick_highest) and prob < best_prob):
-            best_prob = prob
-            best_start = cand_idx
-
-    return df.iloc[best_start : best_start + n_samples]
+    return df.iloc[:n_samples]
 
 
-def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=12.0, duration_unauth_sec=12.0, speed_multiplier=1.0):
+def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=15.0, duration_unauth_sec=15.0, speed_multiplier=1.0):
     """
-    Runs a live 20 Hz driver-handover demonstration on unseen Track D:
-      - Stage 1: Streams Authorized owner driving -> HUD stays GREEN (AUTHORIZED)
-      - Stage 2: Simulates mid-drive takeover by an Unauthorized driver -> triggers RED ALARM
-                 and buzzer within 4.0 seconds (8 consecutive 0.5s strides)
+    Runs an unbiased, real-time 20 Hz driver-handover demonstration on unseen Track U:
+      - Stage 1: Streams the first active chronological Authorized segment -> AUTHORIZED
+      - Stage 2: Seamlessly transitions into an Unauthorized Track U segment without resetting
+                 internal smoothing state, matching real-world mid-drive takeover dynamics.
     """
     script_dir = os.path.dirname(os.path.abspath(__file__))
     data_dir = os.path.join(script_dir, "Data")
 
-    # Automatically locate an Authorized and an Unauthorized recording from unseen Track D
-    auth_candidates = [
-        os.path.join(data_dir, "eval Data", "Authorized_D_data", "driveprint_Eyal_TrackD_Run1.csv"),
-        os.path.join(data_dir, "driveprint_Eyal_TrackD_Run1.csv"),
-    ]
-    unauth_candidates = [
-        os.path.join(data_dir, "eval Data", "Closed Set", "driveprint_Daniel_TrackD_Run3.csv"),
-        os.path.join(data_dir, "eval Data", "Closed Set", "driveprint_Rom_TrackD_Run4.csv"),
-        os.path.join(data_dir, "eval Data", "Open Set", "driveprint_Shira_TrackD_Run2.csv"),
-        os.path.join(data_dir, "driveprint_Daniel_TrackD_Run3.csv"),
-        os.path.join(data_dir, "driveprint_Rom_TrackD_Run4.csv"),
-    ]
-    auth_file = next((f for f in auth_candidates if os.path.isfile(f)), None)
-    unauth_file = next((f for f in unauth_candidates if os.path.isfile(f)), None)
+    # Dynamically discover Track U recordings without hardcoding participant identifiers
+    auth_files = sorted(glob.glob(os.path.join(data_dir, "eval Data", "Authorized_U_data", "*.csv")))
+    unauth_files = sorted(
+        glob.glob(os.path.join(data_dir, "eval Data", "Closed Set", "*.csv"))
+        + glob.glob(os.path.join(data_dir, "eval Data", "Open Set", "*.csv"))
+    )
+    auth_file = auth_files[0] if auth_files else None
+    unauth_file = unauth_files[0] if unauth_files else None
 
     if not auth_file or not unauth_file:
-        all_d = sorted(glob.glob(os.path.join(data_dir, "**", "*TrackD*.csv"), recursive=True))
-        for candidate_path in all_d:
+        all_u = sorted(glob.glob(os.path.join(data_dir, "**", "*TrackU*.csv"), recursive=True))
+        for candidate_path in all_u:
             try:
                 preview_df = pd.read_csv(candidate_path, nrows=5)
                 if int(preview_df["is_authorized"].iloc[0]) == 1 and not auth_file:
@@ -594,7 +558,7 @@ def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=12.0, dura
 
     if not auth_file or not unauth_file:
         raise FileNotFoundError(
-            f"Handover demo requires both an Authorized and an Unauthorized Track D CSV in '{data_dir}'."
+            f"Handover demo requires both an Authorized and an Unauthorized Track U CSV in '{data_dir}'."
         )
 
     df_auth = _prepare_demo_dataframe(auth_file)
@@ -602,19 +566,19 @@ def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=12.0, dura
 
     n_auth = int(duration_auth_sec * SAMPLING_RATE_HZ)
     n_unauth = int(duration_unauth_sec * SAMPLING_RATE_HZ)
-    slice_auth = _select_representative_slice(df_auth, engine, n_auth, pick_highest=True)
-    slice_unauth = _select_representative_slice(df_unauth, engine, n_unauth, pick_highest=False)
+    slice_auth = _select_first_active_slice(df_auth, n_auth)
+    slice_unauth = _select_first_active_slice(df_unauth, n_unauth)
 
     print("=" * 92)
     print("=== DrivePrint Live Simulation: Continuous Biometric Driver Authentication ===")
-    print(f"=== Phase 1 ({duration_auth_sec:.0f}s): Authorized Driver   -> Expect GREEN (Authorized)              ===")
-    print(f"=== Phase 2 ({duration_unauth_sec:.0f}s): Unauthorized Driver -> Expect RED   (Unauthorized in 4.0s!) ===")
+    print(f"=== Phase 1 ({duration_auth_sec:.0f}s): Authorized Driver   -> Continuous Verification              ===")
+    print(f"=== Phase 2 ({duration_unauth_sec:.0f}s): Unauthorized Driver -> Unbiased Mid-Drive Takeover Test   ===")
     print("=" * 92)
 
     sleep_dt = DT / max(speed_multiplier, 0.1)
 
     try:
-        print(f"\n{Fore.CYAN}{Style.BRIGHT}>>> [STAGE 1] Authorized driver is driving on Track D...{Style.RESET_ALL}")
+        print(f"\n{Fore.CYAN}{Style.BRIGHT}>>> [STAGE 1] Authorized driver is driving on Track U...{Style.RESET_ALL}")
         for _, row in slice_auth.iterrows():
             engine.push_sample(
                 float(row["throttle"]),
@@ -622,7 +586,6 @@ def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=12.0, dura
                 float(row["steering"]),
                 float(row["d_throttle"]),
                 float(row["d_steering"]),
-                sim_tag="Authorized",
             )
             time.sleep(sleep_dt)
 
@@ -631,9 +594,7 @@ def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=12.0, dura
             ">>> [DRIVER SWITCH] Unauthorized driver takes control of the vehicle! <<<"
             f"{Style.RESET_ALL}\n"
         )
-        # Clear smoothing buffer at the instant handover boundary to measure exact 8-stride response latency
-        engine.prob_history.clear()
-
+        # Preserve internal smoothing history across the takeover to reflect real on-device latency
         for _, row in slice_unauth.iterrows():
             engine.push_sample(
                 float(row["throttle"]),
@@ -641,7 +602,6 @@ def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=12.0, dura
                 float(row["steering"]),
                 float(row["d_throttle"]),
                 float(row["d_steering"]),
-                sim_tag="Unauthorized",
             )
             time.sleep(sleep_dt)
 
@@ -661,7 +621,7 @@ def main():
         "--mode",
         choices=["forza", "demo"],
         default=None,
-        help="'forza' for live UDP stream on port 5000, 'demo' for Track D driver-handover simulation",
+        help="'forza' for live UDP stream on port 5000, 'demo' for Track U driver-handover simulation",
     )
     parser.add_argument("--ip", default="127.0.0.1", help="UDP bind IP for Forza Data Out (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=5000, help="UDP port for Forza Data Out (default: 5000)")
@@ -682,14 +642,14 @@ def main():
     if mode is None:
         print("\nSelect Live Operation Mode:")
         print("  [1] Live Forza Horizon / Motorsport UDP Stream (Port 5000)")
-        print("  [2] Live Handover Demo (Unseen Track D with Real-Time Alarm & HUD)")
+        print("  [2] Live Handover Demo (Unseen Track U with Real-Time Alarm & HUD)")
         choice = input("Enter choice (1 or 2, default=2): ").strip()
         mode = "forza" if choice == "1" else "demo"
 
     if mode == "forza":
         run_live_forza_udp(engine, args.ip, args.port)
     else:
-        run_handover_demo(engine, duration_auth_sec=10.0, duration_unauth_sec=10.0, speed_multiplier=args.speed)
+        run_handover_demo(engine, duration_auth_sec=15.0, duration_unauth_sec=15.0, speed_multiplier=args.speed)
 
 
 if __name__ == "__main__":

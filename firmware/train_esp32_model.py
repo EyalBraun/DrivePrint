@@ -1,49 +1,1085 @@
 """
-DrivePrint — Physical ESP32 RC Vehicle Model Trainer (firmware/train_esp32_model.py)
+DrivePrint — Physical ESP32-WROVER Training, Evaluation & Export Pipeline
+(firmware/train_esp32_model.py)
 
-Dedicated training entrypoint for physical RC vehicle MicroSD telemetry stored inside
-'firmware/Data/' (kept completely isolated from Forza simulation logs in 'sim/Data/').
-
-Workflow:
-  1. Copy the contents of '/Data' from the ESP32 MicroSD card into 'firmware/Data/'.
-  2. Run `python firmware/train_esp32_model.py`.
-  3. Set `#define DATA_COLLECTION_MODE false` in 'firmware/include/Config.h' and flash ESP32.
+Self-contained training and evaluation workflow for 20 Hz MicroSD telemetry stored
+in `firmware/Data/`:
+  1. Trains a class-balanced compact MLP (16 -> 32 -> 16 -> 1) exclusively on
+     Tracks A and B with Purged 5-Fold Contiguous Temporal-Block OOF threshold
+     calibration (zero shared raw 20 Hz samples across folds).
+  2. Performs one-shot blind evaluation on unseen free-driving Track U across:
+       - Trip-level 15-window causal rolling evaluation (Closed-Set & Open-Set)
+       - Exact hardware-matched ESP32 guard mode (4-window mean + K=8 + +0.10 hysteresis)
+       - Cohort active-window counts and per-driver error breakdown
+       - Quantitative ablation study (A1-A4) and 16-D permutation feature importance
+       - Unbiased, model-free mid-drive takeover latency across blind Track U handoffs
+  3. Saves four minimalist 300-DPI publication figures (`esp32_roc_curve.png`,
+     `esp32_live_handoff_pt.png`, `esp32_ablation_study.png`,
+     `esp32_feature_importance.png`).
+  4. Exports frozen StandardScaler and MLP parameters (1,121 float32 values = 4.38 KiB)
+     to `firmware/include/DrivePrintModelWeights.h`.
 """
 
 import os
 import sys
+import glob
+import argparse
+import joblib
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
+from sklearn.neural_network import MLPClassifier
+from sklearn.preprocessing import StandardScaler
+from sklearn.utils.class_weight import compute_sample_weight
+from sklearn.metrics import confusion_matrix, roc_curve, auc
+from sklearn.inspection import permutation_importance
 
-FIRMWARE_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.dirname(FIRMWARE_DIR)
-SIM_DIR = os.path.join(REPO_ROOT, "sim")
+# Deterministic seed for reproducible training, ablation, and permutation importance
+np.random.seed(42)
 
-if SIM_DIR not in sys.path:
-    sys.path.insert(0, SIM_DIR)
+# Clean academic typography for generated figures
+plt.rcParams["font.sans-serif"] = ["Segoe UI", "Arial", "Helvetica", "DejaVu Sans"]
+plt.rcParams["font.family"] = "sans-serif"
+plt.rcParams["axes.unicode_minus"] = False
 
-import train_model  # noqa: E402
+# Telemetry and sliding-window constants (mirrored 1-to-1 in DrivePrintTinyML.h)
+SAMPLING_RATE_HZ = 20          # 20 Hz control sampling rate (dt = 0.05 s)
+WINDOW_SIZE = 40               # 2.0 s sliding window (40 samples)
+STRIDE_SIZE = 10               # 0.5 s step stride (10 samples)
+ROLLING_WINDOWS = 15           # 7.5 s causal rolling mean for offline evaluation
 
+# On-device ESP32-WROVER guard state-machine parameters
+GUARD_SMOOTH_LEN = 4           # 4-window rolling mean on microcontroller
+GUARD_CONSECUTIVE_WINDOWS = 8  # K = 8 consecutive sub-threshold strides (4.0 s)
+GUARD_HYSTERESIS = 0.10        # +0.10 unlock margin to prevent alarm chattering
+
+# Ordered 16-D behavioral control feature definitions (indices 0..15)
+FEATURE_SPECS = [
+    ("Mean |ΔSteering/Δt|", "Control-Transition Sharpness"),     # 0
+    ("ΔSteering/Δt Std", "Control-Transition Sharpness"),        # 1
+    ("Max |ΔSteering/Δt|", "Control-Transition Sharpness"),      # 2
+    ("Steering Reversals", "Control Rhythm & Occupancy"),        # 3
+    ("Mean |Steering|", "Control Actuation Intensity"),          # 4
+    ("Steering Std", "Control Actuation Intensity"),             # 5
+    ("Mean Throttle", "Control Actuation Intensity"),            # 6
+    ("Throttle Std", "Control Actuation Intensity"),             # 7
+    ("Mean |ΔThrottle/Δt|", "Control-Transition Sharpness"),     # 8
+    ("ΔThrottle/Δt Std", "Control-Transition Sharpness"),        # 9
+    ("Mean Brake", "Control Actuation Intensity"),               # 10
+    ("Brake Std", "Control Actuation Intensity"),                # 11
+    ("Full-Throttle Ratio", "Control Rhythm & Occupancy"),       # 12
+    ("Coast Ratio", "Control Rhythm & Occupancy"),               # 13
+    ("Active Braking Ratio", "Control Rhythm & Occupancy"),      # 14
+    ("90th-Pct |ΔSteering/Δt|", "Control-Transition Sharpness"), # 15
+]
+
+# Non-derivative raw-control feature subset used for Ablation A1 (omits d_steering/d_throttle)
+RAW_ONLY_INDICES = [4, 5, 6, 7, 10, 11, 12, 13, 14]
+
+
+# ============================================================================
+# DATA LOADING & 16-D FEATURE EXTRACTION
+# ============================================================================
+
+def load_csv_folder(folder_path, tag, allow_empty=False):
+    """
+    Loads all valid 20 Hz telemetry CSV recordings from `folder_path`, enforces
+    chronological timestamp ordering, computes first-order derivatives when absent,
+    and assigns a unique `_file_id` to keep sliding windows isolated per session.
+    """
+    if not os.path.isdir(folder_path):
+        if allow_empty:
+            return None
+        raise FileNotFoundError(f"Missing directory: '{folder_path}'")
+
+    # Case-insensitive deduplication prevents double-loading on Windows filesystems
+    file_map = {os.path.normcase(os.path.abspath(f)): f for f in glob.glob(os.path.join(folder_path, "*.csv"))}
+    csv_files = sorted(file_map.values())
+    if not csv_files:
+        if allow_empty:
+            return None
+        raise ValueError(f"No CSV files found in '{folder_path}'.")
+
+    frames = []
+    req = ["throttle", "brake", "steering", "is_authorized"]
+    for idx, fpath in enumerate(csv_files):
+        fname = os.path.basename(fpath)
+        df = pd.read_csv(fpath)
+        df.columns = [c.strip() for c in df.columns]
+        if any(c not in df.columns for c in req):
+            continue
+
+        for c in req:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+
+        if "timestamp_s" in df.columns:
+            df["timestamp_s"] = pd.to_numeric(df["timestamp_s"], errors="coerce")
+            df = (
+                df.dropna(subset=req + ["timestamp_s"])
+                .sort_values("timestamp_s", kind="mergesort")
+                .reset_index(drop=True)
+            )
+        else:
+            df = df.dropna(subset=req).reset_index(drop=True)
+
+        if len(df) < WINDOW_SIZE:
+            continue
+
+        # Preserve logged first-order derivatives or derive 20 Hz backward differences
+        df["d_throttle"] = (
+            pd.to_numeric(df["d_throttle"], errors="coerce").fillna(0.0)
+            if "d_throttle" in df.columns
+            else (df["throttle"].diff() * SAMPLING_RATE_HZ).fillna(0.0)
+        )
+        df["d_steering"] = (
+            pd.to_numeric(df["d_steering"], errors="coerce").fillna(0.0)
+            if "d_steering" in df.columns
+            else (df["steering"].diff() * SAMPLING_RATE_HZ).fillna(0.0)
+        )
+        if "driver_name" not in df.columns:
+            df["driver_name"] = "Unknown"
+        if "run_number" not in df.columns:
+            df["run_number"] = idx + 1
+        df["_file_id"] = f"{tag}::{fname}"
+        frames.append(df)
+
+    if not frames:
+        if allow_empty:
+            return None
+        raise ValueError(f"No valid CSV files parsed in '{folder_path}'.")
+    return pd.concat(frames, ignore_index=True)
+
+
+def load_datasets(data_root):
+    """
+    Loads the strictly isolated DrivePrint split hierarchy:
+      - Training Data/                -> Tracks A & B (Authorized + Closed-Set Impostors)
+      - eval Data/Authorized_U_data/  -> Unseen Track U (Authorized owner)
+      - eval Data/Closed Set/         -> Unseen Track U (Impostors seen in training)
+      - eval Data/Open Set/           -> Unseen Track U (Zero-shot unseen impostors)
+    """
+    train_df = load_csv_folder(os.path.join(data_root, "Training Data"), "Train")
+    eval_root = os.path.join(data_root, "eval Data")
+    auth_df = load_csv_folder(os.path.join(eval_root, "Authorized_U_data"), "Auth_U")
+    closed_unauth = load_csv_folder(os.path.join(eval_root, "Closed Set"), "Closed_U")
+    open_unauth = load_csv_folder(os.path.join(eval_root, "Open Set"), "Open_U", allow_empty=True)
+
+    closed_df = pd.concat([auth_df, closed_unauth], ignore_index=True)
+    open_df = pd.concat([auth_df, open_unauth], ignore_index=True) if open_unauth is not None else None
+    return train_df, closed_df, open_df
+
+
+def _window_vec_16(w):
+    """
+    Computes the exact 16-D track-invariant behavioral control feature vector
+    from a (40, 5) window [throttle, brake, steering, d_throttle, d_steering].
+    Matches `DrivePrintBiometricGuard::extractFeatures16()` in DrivePrintTinyML.h 1-to-1.
+    """
+    th, br, st, d_th, d_st = w[:, 0], w[:, 1], w[:, 2], w[:, 3], w[:, 4]
+    return [
+        np.mean(np.abs(d_st)),                      # 0:  Mean |dSteering/dt|
+        np.std(d_st),                               # 1:  Signed std(dSteering/dt)
+        np.max(np.abs(d_st)),                       # 2:  Max |dSteering/dt|
+        np.sum((d_st[:-1] * d_st[1:]) < 0),         # 3:  Steering derivative sign reversals
+        np.mean(np.abs(st)),                        # 4:  Mean |Steering|
+        np.std(st),                                 # 5:  Signed std(Steering)
+        np.mean(th),                                # 6:  Mean Throttle
+        np.std(th),                                 # 7:  Std(Throttle)
+        np.mean(np.abs(d_th)),                      # 8:  Mean |dThrottle/dt|
+        np.std(d_th),                               # 9:  Signed std(dThrottle/dt)
+        np.mean(br),                                # 10: Mean Brake
+        np.std(br),                                 # 11: Std(Brake)
+        float(np.mean(th > 0.85)),                  # 12: Sustained full-throttle ratio
+        float(np.mean((th < 0.05) & (br < 0.05))),  # 13: Coasting ratio
+        float(np.mean(br > 0.10)),                  # 14: Active braking ratio
+        float(np.percentile(np.abs(d_st), 90)),     # 15: 90th percentile of |dSteering/dt|
+    ]
+
+
+def _is_idle(w):
+    """
+    Four-channel control-only idle detector (zero speed or GPS sensors):
+    returns True when all driver inputs remain negligible across the full 2.0 s window.
+    """
+    return (
+        np.max(w[:, 0]) < 0.02
+        and np.max(w[:, 1]) < 0.02
+        and np.max(np.abs(w[:, 2])) < 0.03
+        and np.max(np.abs(w[:, 4])) < 0.05
+    )
+
+
+def extract_windows(df, return_strides=False, filter_idle=True):
+    """
+    Extracts sliding 2.0 s (stride 0.5 s) 16-D feature matrices per recording session,
+    optionally removing stationary idle windows and returning exact chronological stride indices.
+    """
+    feats, labels, groups, strides = [], [], [], []
+    g_cols = ["_file_id"] if "_file_id" in df.columns else ["driver_name", "track"]
+
+    for keys, grp in df.groupby(g_cols, sort=False):
+        if "timestamp_s" in grp.columns:
+            grp = grp.sort_values("timestamp_s", kind="mergesort")
+        vals = grp[["throttle", "brake", "steering", "d_throttle", "d_steering"]].values
+        lbl = int(grp["is_authorized"].iloc[0])
+        gid = keys[0] if isinstance(keys, tuple) else str(keys)
+
+        for s in range(0, len(vals) - WINDOW_SIZE + 1, STRIDE_SIZE):
+            w = vals[s : s + WINDOW_SIZE]
+            if filter_idle and _is_idle(w):
+                continue
+            feats.append(_window_vec_16(w))
+            labels.append(lbl)
+            groups.append(gid)
+            strides.append(s // STRIDE_SIZE)
+
+    X = np.array(feats, dtype=np.float32)
+    y = np.array(labels, dtype=np.int32)
+    if return_strides:
+        return X, y, groups, np.array(strides, dtype=np.int32)
+    return X, y, groups
+
+
+# ============================================================================
+# METRICS, OOF CALIBRATION & GUARD-MODE EVALUATION
+# ============================================================================
+
+def compute_metrics(y_true, y_pred):
+    """
+    Returns (Accuracy, Balanced Accuracy, FAR, FRR) in percentage units.
+    """
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    total = tn + fp + fn + tp
+    acc = ((tp + tn) / total) * 100.0 if total > 0 else 0.0
+    far = (fp / (fp + tn)) * 100.0 if (fp + tn) > 0 else 0.0
+    frr = (fn / (fn + tp)) * 100.0 if (fn + tp) > 0 else 0.0
+    return acc, 100.0 - 0.5 * (far + frr), far, frr
+
+
+def compute_eer(y_true, probs):
+    """
+    Computes Equal Error Rate (EER, where FAR == FRR) via linear interpolation across [0, 1].
+    """
+    ths = np.linspace(0.0, 1.0, 1001)
+    pos, neg = (y_true == 1), (y_true == 0)
+    np_, nn_ = np.sum(pos), np.sum(neg)
+    fars = np.array([(np.sum((probs >= t) & neg) / nn_) * 100.0 if nn_ > 0 else 0.0 for t in ths])
+    frrs = np.array([(np.sum((probs < t) & pos) / np_) * 100.0 if np_ > 0 else 0.0 for t in ths])
+    diff = fars - frrs
+    sc = np.where(np.diff(np.sign(diff)) != 0)[0]
+    if len(sc) > 0:
+        i = int(sc[0])
+        d0, d1 = diff[i], diff[i + 1]
+        w = abs(d0) / (abs(d0) + abs(d1)) if (abs(d0) + abs(d1)) > 0 else 0.5
+        return float(fars[i] + w * (fars[i + 1] - fars[i])), float(ths[i] + w * (ths[i + 1] - ths[i]))
+    i = int(np.argmin(np.abs(diff)))
+    return float(0.5 * (fars[i] + frrs[i])), float(ths[i])
+
+
+def calibrate_threshold(y_true, probs, max_far=5.0):
+    """
+    Sweeps candidate thresholds in [0.18, 0.85] on Out-Of-Fold scores and selects the
+    frozen threshold tau maximizing Balanced Accuracy subject to OOF FAR <= max_far.
+    """
+    best_sec_th, best_sec_bal = None, -float("inf")
+    fallback_th, fallback_score = 0.50, -float("inf")
+    for th in np.arange(0.18, 0.86, 0.01):
+        _, bal, far, frr = compute_metrics(y_true, (probs >= th).astype(int))
+        if far <= max_far and bal > best_sec_bal:
+            best_sec_bal, best_sec_th = bal, float(th)
+        s = bal - 1.4 * far - 1.2 * frr
+        if s > fallback_score:
+            fallback_score, fallback_th = s, float(th)
+    return best_sec_th if best_sec_th is not None else fallback_th
+
+
+def rolling_probs(groups, probs, window=ROLLING_WINDOWS):
+    """
+    Applies a strictly causal per-session rolling average (min_periods=1, no future
+    look-ahead) over window posterior probabilities.
+    """
+    df_r = pd.DataFrame({"g": [str(g) for g in groups], "p": probs})
+    return (
+        df_r.groupby("g", sort=False)["p"]
+        .transform(lambda s: s.rolling(window=window, min_periods=1).mean())
+        .values
+    )
+
+
+def compute_oof_probs(X_tr, y_tr, g_tr, s_tr, n_splits=5):
+    """
+    Computes leak-free Out-Of-Fold (OOF) probabilities via Purged 5-Fold Contiguous
+    Temporal-Block Cross-Validation:
+      - Partitions every training session chronologically into 5 contiguous blocks (0..4).
+      - Holds out block k of every session in fold k (preserving exact class ratio).
+      - Purges all training windows within +/- 3 raw stride steps of the held-out block
+        in the same session so zero raw 20 Hz samples overlap between train and validation.
+    """
+    f_ids = np.array([str(g) for g in g_tr])
+    df_m = pd.DataFrame({"f": f_ids, "idx": np.arange(len(y_tr))})
+    fold_ids = np.zeros(len(y_tr), dtype=np.int32)
+
+    for _, sub in df_m.groupby("f", sort=False):
+        idxs = sub["idx"].values
+        n = len(idxs)
+        fold_ids[idxs] = (np.arange(n) * n_splits) // max(n, 1)
+
+    purge = (WINDOW_SIZE // STRIDE_SIZE) - 1  # 3 overlapping stride steps (1.5 s)
+    p_oof = np.zeros(len(y_tr), dtype=np.float64)
+
+    for fold_k in range(n_splits):
+        val_i = np.where(fold_ids == fold_k)[0]
+        tr_i = np.where(fold_ids != fold_k)[0]
+        if len(val_i) == 0 or len(tr_i) == 0:
+            continue
+
+        # Exclude boundary training windows whose 2.0 s span touches the validation block
+        keep = np.ones(len(tr_i), dtype=bool)
+        for vf in set(f_ids[val_i]):
+            vs = s_tr[val_i[f_ids[val_i] == vf]]
+            keep &= ~(
+                (f_ids[tr_i] == vf)
+                & (s_tr[tr_i] >= int(vs.min()) - purge)
+                & (s_tr[tr_i] <= int(vs.max()) + purge)
+            )
+        clean_tr = tr_i[keep] if (np.any(keep) and len(np.unique(y_tr[tr_i[keep]])) >= 2) else tr_i
+
+        # Fit StandardScaler and MLP strictly on the purged training partition
+        sc = StandardScaler()
+        X_s = sc.fit_transform(X_tr[clean_tr])
+        mdl = MLPClassifier(hidden_layer_sizes=(32, 16), alpha=0.15, max_iter=500, random_state=42)
+        mdl.fit(X_s, y_tr[clean_tr], sample_weight=compute_sample_weight("balanced", y_tr[clean_tr]))
+        c1 = list(mdl.classes_).index(1)
+        p_oof[val_i] = mdl.predict_proba(sc.transform(X_tr[val_i]))[:, c1]
+    return p_oof
+
+
+def eval_scores_at_th(y_true, scores, th):
+    """
+    Aggregates threshold-dependent (at `th`) and threshold-independent (ROC-AUC, EER) metrics.
+    """
+    acc, bal, far, frr = compute_metrics(y_true, (scores >= th).astype(int))
+    eer, _ = compute_eer(y_true, scores)
+    fpr, tpr, _ = roc_curve(y_true, scores)
+    return {"acc": acc, "bal": bal, "far": far, "frr": frr, "eer": eer, "auc": auc(fpr, tpr)}
+
+
+def evaluate_guard_mode(groups, strides, raw_probs, th):
+    """
+    Replays the exact ESP32-WROVER on-device guard state machine over per-window
+    probabilities: 4-window rolling mean, K = 8 consecutive sub-threshold triggers,
+    +0.10 unlock hysteresis (clamped at 0.95), and state reset across idle gaps.
+    """
+    n = len(raw_probs)
+    sp_arr = np.empty(n, dtype=np.float64)
+    preds = np.empty(n, dtype=np.int32)
+    hist, streak, prev_g, prev_s = [], 0, None, None
+
+    for i in range(n):
+        g, s = str(groups[i]), int(strides[i])
+        # Reset smoothing history and alarm streak on session change or idle gap
+        if g != prev_g or prev_s is None or s != prev_s + 1:
+            hist, streak = [], 0
+        prev_g, prev_s = g, s
+
+        hist.append(float(raw_probs[i]))
+        if len(hist) > GUARD_SMOOTH_LEN:
+            hist.pop(0)
+        sp = sum(hist) / len(hist)
+        sp_arr[i] = sp
+
+        act_th = min(th + GUARD_HYSTERESIS, 0.95) if streak >= GUARD_CONSECUTIVE_WINDOWS else th
+        if sp >= act_th:
+            streak = 0
+            preds[i] = 1
+        else:
+            streak += 1
+            preds[i] = 0 if streak >= GUARD_CONSECUTIVE_WINDOWS else 1
+
+    return sp_arr, preds
+
+
+# ============================================================================
+# MINIMALIST PLOTTING FUNCTIONS (4 PUBLICATION-GRADE FIGURES)
+# ============================================================================
+
+def _style_minimal_axes(ax, grid_axis="both"):
+    """
+    Applies a clean white, border-minimal academic plot style.
+    """
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("#334155")
+    ax.spines["bottom"].set_color("#334155")
+    ax.tick_params(colors="#1e293b", labelsize=9.2)
+    if grid_axis:
+        ax.grid(axis=grid_axis, linestyle="--", linewidth=0.6, color="#cbd5e1", alpha=0.6)
+
+
+def save_minimal_roc(y_cl, r_cl, cl_res, y_op, r_op, op_res, out_dir):
+    """
+    Saves `esp32_roc_curve.png` plotting Closed-Set and Open-Set ROC curves on unseen
+    Track U with marked Equal Error Rate (EER) operating points along FAR == FRR.
+    """
+    fig, ax = plt.subplots(figsize=(5.6, 4.6))
+    ax.plot([0, 1], [0, 1], color="#cbd5e1", linestyle="--", linewidth=1.0)
+    ax.plot([0, 1], [1, 0], color="#cbd5e1", linestyle=":", linewidth=0.9, label="EER Line (FAR = FRR)")
+
+    fpr_c, tpr_c, _ = roc_curve(y_cl, r_cl)
+    cl_eer = cl_res["eer"] / 100.0
+    ax.plot(
+        fpr_c, tpr_c, color="#0f172a", linewidth=2.0,
+        label=f"Closed-Set (AUC = {cl_res['auc']:.3f}, EER = {cl_res['eer']:.1f}%)",
+    )
+    ax.scatter(
+        [cl_eer], [1.0 - cl_eer], color="#0f172a", edgecolor="white",
+        s=46, linewidth=1.1, zorder=5,
+    )
+
+    if op_res is not None and y_op is not None:
+        fpr_o, tpr_o, _ = roc_curve(y_op, r_op)
+        op_eer = op_res["eer"] / 100.0
+        ax.plot(
+            fpr_o, tpr_o, color="#64748b", linestyle="-.", linewidth=2.0,
+            label=f"Open-Set (AUC = {op_res['auc']:.3f}, EER = {op_res['eer']:.1f}%)",
+        )
+        ax.scatter(
+            [op_eer], [1.0 - op_eer], color="#64748b", edgecolor="white",
+            s=46, linewidth=1.1, zorder=5,
+        )
+
+    ax.set_xlim(-0.01, 1.01)
+    ax.set_ylim(-0.01, 1.02)
+    ax.set_xlabel("False Acceptance Rate (FAR)", fontsize=10, color="#0f172a")
+    ax.set_ylabel("True Verification Rate (1 − FRR)", fontsize=10, color="#0f172a")
+    ax.set_title("ROC Curves on Unseen Track U", fontsize=11, fontweight="bold", color="#0f172a", pad=10)
+    _style_minimal_axes(ax, "both")
+    ax.legend(loc="lower right", frameon=False, fontsize=8.5)
+    plt.tight_layout()
+
+    path = os.path.join(out_dir, "esp32_roc_curve.png")
+    plt.savefig(path, dpi=300, facecolor="white")
+    plt.close(fig)
+    return path
+
+
+def _fit_eval_variant(X_tr, y_tr, g_tr, s_tr, X_cl, y_cl, g_cl, X_op=None, y_op=None, g_op=None):
+    """
+    Trains, OOF-calibrates, and evaluates a single pipeline ablation configuration.
+    """
+    sc = StandardScaler()
+    X_s = sc.fit_transform(X_tr)
+    mdl = MLPClassifier(hidden_layer_sizes=(32, 16), alpha=0.15, max_iter=500, random_state=42)
+    mdl.fit(X_s, y_tr, sample_weight=compute_sample_weight("balanced", y_tr))
+
+    c1 = list(mdl.classes_).index(1)
+    th = calibrate_threshold(y_tr, rolling_probs(g_tr, compute_oof_probs(X_tr, y_tr, g_tr, s_tr)))
+    rc = eval_scores_at_th(y_cl, rolling_probs(g_cl, mdl.predict_proba(sc.transform(X_cl))[:, c1]), th)
+    ro = None
+    if X_op is not None and y_op is not None and len(X_op) > 0 and len(np.unique(y_op)) >= 2:
+        ro = eval_scores_at_th(y_op, rolling_probs(g_op, mdl.predict_proba(sc.transform(X_op))[:, c1]), th)
+    return rc, ro
+
+
+def run_ablation_study(
+    train_df, closed_df, open_df,
+    X_tr, y_tr, g_tr, s_tr,
+    X_cl, y_cl, g_cl, s_cl,
+    X_op, y_op, g_op,
+    p_cl, p_op, single_th,
+    cl_res, op_res, out_dir,
+):
+    """
+    Executes the four targeted pipeline ablations (A1-A4), prints a comparison table,
+    and exports `esp32_ablation_study.png`:
+      - A1: Remove derivative features (d_steering, d_throttle)
+      - A2: Remove track isolation (mix first half of Track U into training — leakage check)
+      - A3: Disable control-only idle filtering
+      - A4: Bypass temporal probability smoothing (raw single 2.0 s window decisions)
+    """
+    has_open = op_res is not None and X_op is not None
+
+    # A1: Remove derivative features
+    a1_cl, a1_op = _fit_eval_variant(
+        X_tr[:, RAW_ONLY_INDICES], y_tr, g_tr, s_tr,
+        X_cl[:, RAW_ONLY_INDICES], y_cl, g_cl,
+        X_op[:, RAW_ONLY_INDICES] if has_open else None, y_op, g_op,
+    )
+
+    # A2: Remove track isolation (mix first half of Closed-Set Track U sessions into training)
+    purge = (WINDOW_SIZE // STRIDE_SIZE) - 1
+    cl_m = pd.DataFrame({"g": [str(g) for g in g_cl], "i": np.arange(len(y_cl))})
+    m_tr, m_te = [], []
+    for _, sub in cl_m.groupby("g", sort=False):
+        idx = sub["i"].values
+        mid = len(idx) // 2
+        m_tr.extend(idx[: max(1, mid - purge)])
+        m_te.extend(idx[min(len(idx) - 1, mid + purge) :])
+    m_tr, m_te = np.array(m_tr, dtype=np.int32), np.array(m_te, dtype=np.int32)
+
+    if has_open:
+        op_m = pd.DataFrame({"g": [str(g) for g in g_op], "i": np.arange(len(y_op))})
+        o_te = []
+        for _, sub in op_m.groupby("g", sort=False):
+            idx = sub["i"].values
+            o_te.extend(idx[min(len(idx) - 1, len(idx) // 2 + purge) :])
+        o_te = np.array(o_te, dtype=np.int32)
+        X_op_a2, y_op_a2, g_op_a2 = X_op[o_te], y_op[o_te], [g_op[i] for i in o_te]
+    else:
+        X_op_a2 = y_op_a2 = g_op_a2 = None
+
+    a2_cl, a2_op = _fit_eval_variant(
+        np.vstack([X_tr, X_cl[m_tr]]),
+        np.concatenate([y_tr, y_cl[m_tr]]),
+        list(g_tr) + [f"mix::{g_cl[i]}" for i in m_tr],
+        np.concatenate([s_tr, s_cl[m_tr]]),
+        X_cl[m_te], y_cl[m_te], [g_cl[i] for i in m_te],
+        X_op_a2, y_op_a2, g_op_a2,
+    )
+
+    # A3: Disable idle filtering (include stationary windows)
+    X_tr3, y_tr3, g_tr3, s_tr3 = extract_windows(train_df, return_strides=True, filter_idle=False)
+    X_cl3, y_cl3, g_cl3 = extract_windows(closed_df, filter_idle=False)
+    X_op3, y_op3, g_op3 = extract_windows(open_df, filter_idle=False) if (open_df is not None and has_open) else (None, None, None)
+    a3_cl, a3_op = _fit_eval_variant(X_tr3, y_tr3, g_tr3, s_tr3, X_cl3, y_cl3, g_cl3, X_op3, y_op3, g_op3)
+
+    # A4: Bypass temporal decision smoothing (single-window OOF threshold)
+    a4_cl = eval_scores_at_th(y_cl, p_cl, single_th)
+    a4_op = eval_scores_at_th(y_op, p_op, single_th) if (has_open and p_op is not None) else None
+
+    rows = [
+        ("Full Pipeline", cl_res, op_res),
+        ("A1: No Derivatives", a1_cl, a1_op),
+        ("A2: Mix Track U", a2_cl, a2_op),
+        ("A3: No Idle Filter", a3_cl, a3_op),
+        ("A4: No Smoothing", a4_cl, a4_op),
+    ]
+
+    print("\nAblation Study on Unseen Track U")
+    print("-" * 86)
+    print(f"{'Configuration':<22} | {'Cl. BalAcc':<10} | {'Cl. FAR':<8} | {'Cl. FRR':<8} | {'Cl. AUC':<7} | {'Op. BalAcc':<10} | {'Op. AUC'}")
+    print("-" * 86)
+    for name, rc, ro in rows:
+        ob = f"{ro['bal']:>8.1f}%" if ro else "     N/A "
+        oa = f"{ro['auc']:>6.3f}" if ro else "   N/A"
+        print(f"{name:<22} | {rc['bal']:>8.1f}%  | {rc['far']:>6.1f}%  | {rc['frr']:>6.1f}%  | {rc['auc']:>7.3f} | {ob}  | {oa}")
+    print("-" * 86)
+
+    # Minimalist horizontal bar chart comparing Closed-Set and Open-Set Balanced Accuracy
+    fig, ax = plt.subplots(figsize=(6.8, 3.6))
+    labels = [r[0] for r in rows][::-1]
+    cl_vals = [r[1]["bal"] for r in rows][::-1]
+    y_pos = np.arange(len(labels))
+
+    if has_open:
+        op_vals = [r[2]["bal"] for r in rows][::-1]
+        h = 0.34
+        b1 = ax.barh(y_pos + h / 2, cl_vals, h, color="#0f172a", label="Closed-Set")
+        b2 = ax.barh(y_pos - h / 2, op_vals, h, color="#94a3b8", label="Open-Set")
+        for b in list(b1) + list(b2):
+            w = b.get_width()
+            ax.text(w + 1.0, b.get_y() + b.get_height() / 2, f"{w:.1f}%", va="center", fontsize=8.2, color="#1e293b")
+    else:
+        b1 = ax.barh(y_pos, cl_vals, 0.45, color="#0f172a", label="Closed-Set")
+        for b in b1:
+            w = b.get_width()
+            ax.text(w + 1.0, b.get_y() + b.get_height() / 2, f"{w:.1f}%", va="center", fontsize=8.5, color="#1e293b")
+
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels, fontsize=9.2)
+    ax.set_xlim(0, 112)
+    ax.set_xlabel("Balanced Accuracy (%)", fontsize=9.8, color="#0f172a")
+    ax.set_title("Pipeline Ablation Analysis (Track U)", fontsize=10.8, fontweight="bold", color="#0f172a", pad=22)
+    _style_minimal_axes(ax, "x")
+    ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, frameon=False, fontsize=8.8)
+    plt.tight_layout()
+
+    path = os.path.join(out_dir, "esp32_ablation_study.png")
+    plt.savefig(path, dpi=300, facecolor="white")
+    plt.close(fig)
+    return path
+
+
+def run_feature_importance(nn_model, scaler, closed_df, open_df, out_dir):
+    """
+    Quantifies relative ROC-AUC permutation importance across all 16 behavioral control
+    features on deduplicated unseen Track U sessions and saves `esp32_feature_importance.png`.
+    """
+    combined = pd.concat([closed_df, open_df], ignore_index=True) if open_df is not None else closed_df.copy()
+    if "_file_id" in combined.columns:
+        base = combined["_file_id"].apply(lambda s: str(s).split("::")[-1])
+        first = combined.groupby(base)["_file_id"].transform("first")
+        combined = combined[combined["_file_id"] == first].reset_index(drop=True)
+
+    X_u, y_u, _ = extract_windows(combined, filter_idle=True)
+    perm = permutation_importance(nn_model, scaler.transform(X_u), y_u, scoring="roc_auc", n_repeats=20, random_state=42)
+    imp = np.maximum(0.0, perm.importances_mean)
+    shares = (imp / (float(np.sum(imp)) or 1.0)) * 100.0
+    order = np.argsort(shares)[::-1]
+
+    print("\n16-D Feature Importance on Unseen Track U")
+    print("-" * 84)
+    print(f"{'Rank':<5} | {'Feature':<26} | {'Category':<30} | {'Share (%)'}")
+    print("-" * 84)
+    cat_sum = {}
+    for rk, idx in enumerate(order, 1):
+        fn, fc = FEATURE_SPECS[idx]
+        cat_sum[fc] = cat_sum.get(fc, 0.0) + float(shares[idx])
+        print(f"{rk:<5d} | {fn:<26} | {fc:<30} | {shares[idx]:>6.1f}%")
+    print("-" * 84)
+    print("Category Totals: " + " | ".join(f"{k}: {v:.1f}%" for k, v in sorted(cat_sum.items(), key=lambda kv: -kv[1])))
+
+    palette = {
+        "Control-Transition Sharpness": "#0f172a",
+        "Control Actuation Intensity": "#475569",
+        "Control Rhythm & Occupancy": "#94a3b8",
+    }
+    p_ord = order[::-1]
+    vals = shares[p_ord]
+    y_pos = np.arange(len(p_ord))
+
+    fig, ax = plt.subplots(figsize=(6.8, 4.8))
+    ax.barh(y_pos, vals, height=0.64, color=[palette[FEATURE_SPECS[i][1]] for i in p_ord])
+    max_v = max(float(np.max(vals)), 5.0)
+    for i, v in enumerate(vals):
+        ax.text(v + max_v * 0.018, i, f"{v:.1f}%", va="center", fontsize=8.0, color="#1e293b")
+
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels([FEATURE_SPECS[i][0] for i in p_ord], fontsize=8.8)
+    ax.set_xlim(0, max_v * 1.15)
+    ax.set_xlabel("Relative ROC-AUC Importance (%)", fontsize=9.8, color="#0f172a")
+    ax.set_title("16-D Behavioral Control Feature Importance", fontsize=10.8, fontweight="bold", color="#0f172a", pad=10)
+    _style_minimal_axes(ax, "x")
+    ax.legend(
+        handles=[Patch(facecolor=c, label=k) for k, c in palette.items()],
+        loc="lower right", frameon=False, fontsize=8.0,
+    )
+    plt.tight_layout()
+
+    path = os.path.join(out_dir, "esp32_feature_importance.png")
+    plt.savefig(path, dpi=300, facecolor="white")
+    plt.close(fig)
+    return path
+
+
+def _collect_blind_active_slices(df_sub, n_samples):
+    """
+    Extracts all non-overlapping contiguous active driving segments of length `n_samples`
+    using ONLY the control-only idle filter (100% model-free, zero cherry-picking).
+    """
+    slices = []
+    g_col = "_file_id" if "_file_id" in df_sub.columns else "driver_name"
+
+    for _, grp in df_sub.groupby(g_col, sort=False):
+        if "timestamp_s" in grp.columns:
+            grp = grp.sort_values("timestamp_s", kind="mergesort")
+        vals = grp[["throttle", "brake", "steering", "d_throttle", "d_steering"]].values
+        pos = 0
+        while pos + n_samples <= len(vals):
+            seg = vals[pos : pos + n_samples]
+            has_idle = any(_is_idle(seg[w0 : w0 + WINDOW_SIZE]) for w0 in range(0, n_samples - WINDOW_SIZE + 1, STRIDE_SIZE))
+            if not has_idle:
+                slices.append(seg[:, :3].copy())
+                pos += n_samples  # Non-overlapping chronological advance
+            else:
+                pos += STRIDE_SIZE
+
+    if not slices and len(df_sub) >= n_samples:
+        slices.append(df_sub.iloc[:n_samples][["throttle", "brake", "steering"]].values.copy())
+    return slices
+
+
+def _stream_pt(controls_3ch, nn_model, scaler, th):
+    """
+    Simulates real-time 20 Hz ESP32-WROVER guard execution continuously across a raw
+    3-channel [throttle, brake, steering] stream without resetting state at takeover.
+    """
+    dt = 1.0 / SAMPLING_RATE_HZ
+    c1 = list(nn_model.classes_).index(1)
+    n = len(controls_3ch)
+    s5 = np.zeros((n, 5), dtype=np.float32)
+    s5[:, :3] = controls_3ch
+    s5[1:, 3] = (controls_3ch[1:, 0] - controls_3ch[:-1, 0]) / dt
+    s5[1:, 4] = (controls_3ch[1:, 2] - controls_3ch[:-1, 2]) / dt
+
+    times, smooth_p, states = [], [], []
+    hist, streak = [], 0
+    for end_i in range(WINDOW_SIZE, n + 1, STRIDE_SIZE):
+        w = s5[end_i - WINDOW_SIZE : end_i]
+        times.append(end_i * dt)
+        if _is_idle(w):
+            hist, streak = [], 0
+            smooth_p.append(0.5)
+            states.append("IDLE")
+            continue
+        fv = scaler.transform(np.array([_window_vec_16(w)], dtype=np.float32))
+        rp = float(nn_model.predict_proba(fv)[0, c1])
+        hist.append(rp)
+        if len(hist) > GUARD_SMOOTH_LEN:
+            hist.pop(0)
+        sp = sum(hist) / len(hist)
+        smooth_p.append(sp)
+
+        act_th = min(th + GUARD_HYSTERESIS, 0.95) if streak >= GUARD_CONSECUTIVE_WINDOWS else th
+        if sp >= act_th:
+            streak = 0
+            states.append("AUTHORIZED")
+        else:
+            streak += 1
+            states.append("ALARM" if streak >= GUARD_CONSECUTIVE_WINDOWS else "AUTHORIZED")
+
+    return np.array(times), np.array(smooth_p), states
+
+
+def save_minimal_handoff_pt(closed_df, open_df, nn_model, scaler, th, out_dir, phase_sec=20.0):
+    """
+    Evaluates unbiased mid-drive takeover detection latency across all non-overlapping
+    blind chronological active segments on Track U (zero model-guided slice selection
+    and zero state reset at takeover). Plots the representative median-latency trial
+    to `esp32_live_handoff_pt.png` and returns summary statistics.
+    """
+    n_p = int(phase_sec * SAMPLING_RATE_HZ)
+    auth_slices = _collect_blind_active_slices(closed_df[closed_df["is_authorized"] == 1], n_p)
+
+    # Combine all Track U impostor streams (Closed-Set + Open-Set if present) blindly
+    imp_frames = [closed_df[closed_df["is_authorized"] == 0]]
+    if open_df is not None:
+        imp_frames.append(open_df[open_df["is_authorized"] == 0])
+    imp_all = pd.concat(imp_frames, ignore_index=True)
+    imp_slices = _collect_blind_active_slices(imp_all, n_p)
+
+    if not auth_slices or not imp_slices:
+        return None, None
+
+    # Pair chronological active slices deterministically without cherry-picking
+    n_trials = min(len(auth_slices), len(imp_slices))
+    trials = []
+    for k in range(n_trials):
+        stream = np.vstack([auth_slices[k], imp_slices[k]])
+        times, smooth_p, states = _stream_pt(stream, nn_model, scaler, th)
+        alarm_idx = [i for i in range(len(times)) if times[i] >= phase_sec and states[i] == "ALARM"]
+        t_alarm = float(times[alarm_idx[0]]) if alarm_idx else None
+        latency = (t_alarm - phase_sec) if t_alarm is not None else None
+        trials.append((latency, t_alarm, alarm_idx[0] if alarm_idx else None, times, smooth_p))
+
+    detected = [tr for tr in trials if tr[0] is not None]
+    if detected:
+        detected.sort(key=lambda tr: tr[0])
+        median_trial = detected[len(detected) // 2]
+        latencies = [tr[0] for tr in detected]
+        stats = {
+            "median_s": float(np.median(latencies)),
+            "mean_s": float(np.mean(latencies)),
+            "detected": len(detected),
+            "total": len(trials),
+        }
+    else:
+        median_trial = trials[0]
+        stats = {"median_s": None, "mean_s": None, "detected": 0, "total": len(trials)}
+
+    latency, t_alarm, al_i, times, smooth_p = median_trial
+
+    # Minimalist p(t) trace for the representative median-latency blind handoff
+    fig, ax = plt.subplots(figsize=(6.8, 3.4))
+    ax.plot(times, smooth_p, color="#0f172a", linewidth=2.0, zorder=4)
+    ax.axhline(th, color="#64748b", linestyle="--", linewidth=1.1, zorder=2)
+    ax.text(float(times[-1]) - 0.3, th + 0.03, f"τ = {th:.2f}", ha="right", va="bottom", fontsize=8.8, color="#475569")
+
+    ax.axvline(phase_sec, color="#475569", linestyle=":", linewidth=1.2, zorder=3)
+    ax.text(phase_sec - 0.5, 1.05, "Authorized", ha="right", va="bottom", fontsize=8.8, color="#475569")
+    ax.text(phase_sec + 0.5, 1.05, f"Takeover ({phase_sec:.0f} s)", ha="left", va="bottom", fontsize=8.8, color="#0f172a")
+
+    if t_alarm is not None and al_i is not None:
+        p_al = float(smooth_p[al_i])
+        ax.scatter([t_alarm], [p_al], color="#dc2626", s=45, zorder=6)
+        ax.text(
+            t_alarm + 0.5, min(p_al + 0.08, th - 0.08) if p_al < th - 0.16 else max(p_al - 0.10, 0.02),
+            f"Alert (+{latency:.1f} s)",
+            ha="left", va="bottom", fontsize=8.8, fontweight="bold", color="#dc2626",
+            bbox=dict(facecolor="white", edgecolor="none", pad=1.2, alpha=0.88),
+            zorder=7,
+        )
+
+    ax.set_xlim(float(times[0]), float(times[-1]))
+    ax.set_ylim(-0.03, 1.14)
+    ax.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    ax.set_xlabel("Time t (s)", fontsize=9.8, color="#0f172a")
+    ax.set_ylabel("Confidence p(t)", fontsize=9.8, color="#0f172a")
+    _style_minimal_axes(ax, "y")
+    plt.tight_layout()
+
+    path = os.path.join(out_dir, "esp32_live_handoff_pt.png")
+    plt.savefig(path, dpi=300, facecolor="white")
+    plt.close(fig)
+    return path, stats
+
+
+# ============================================================================
+# C++17 HEADER EXPORT FOR ESP32 FLASH (4.38 KiB / 4,484 BYTES)
+# ============================================================================
+
+def _fmt_cpp_array(arr, name, per_line=8):
+    """
+    Formats a NumPy array as a row-major C++17 `constexpr float[]` literal.
+    """
+    flat = np.asarray(arr, dtype=np.float32).ravel()
+    lines = [f"constexpr float {name}[{len(flat)}] = {{"]
+    for i in range(0, len(flat), per_line):
+        chunk = ", ".join(f"{float(v):.8e}f" for v in flat[i : i + per_line])
+        lines.append(f"    {chunk}{',' if (i + per_line) < len(flat) else ''}")
+    lines.append("};")
+    return "\n".join(lines)
+
+
+def export_esp32_header(nn_model, scaler, locked_th, single_th, auth_driver, header_path):
+    """
+    Serializes StandardScaler parameters (32 float32) and MLP weights/biases
+    (1,089 float32; total 1,121 float32 = 4,484 bytes = 4.38 KiB) into a
+    self-contained C++17 header compiled directly into ESP32-WROVER Flash memory.
+    """
+    n_in, n_h1 = nn_model.coefs_[0].shape
+    _, n_h2 = nn_model.coefs_[1].shape
+    raw_scale = np.asarray(scaler.scale_, dtype=np.float32)
+    safe_scale = np.where(raw_scale == 0.0, 1.0, raw_scale).astype(np.float32)
+
+    clean_driver = str(auth_driver).replace("\\", "").replace('"', "").strip() or "Owner"
+    content = "\n".join([
+        "#pragma once",
+        "// Auto-generated by firmware/train_esp32_model.py — do not edit manually.",
+        "// 1,121 float32 parameters (32 StandardScaler + 1,089 MLP) = 4,484 bytes (4.38 KiB).",
+        "",
+        "namespace DrivePrintWeights {",
+        "",
+        f'constexpr const char* AUTHORIZED_DRIVER = "{clean_driver}";',
+        f"constexpr int INPUT_DIM  = {n_in};",
+        f"constexpr int HIDDEN1_DIM = {n_h1};",
+        f"constexpr int HIDDEN2_DIM = {n_h2};",
+        f"constexpr float CALIBRATED_THRESHOLD = {locked_th:.6f}f;",
+        f"constexpr float SINGLE_WINDOW_THRESHOLD = {single_th:.6f}f;",
+        "",
+        _fmt_cpp_array(scaler.mean_, "SCALER_MEAN"),
+        "",
+        _fmt_cpp_array(safe_scale, "SCALER_SCALE"),
+        "",
+        _fmt_cpp_array(nn_model.coefs_[0], "WEIGHTS_L1"),
+        "",
+        _fmt_cpp_array(nn_model.intercepts_[0], "BIASES_L1"),
+        "",
+        _fmt_cpp_array(nn_model.coefs_[1], "WEIGHTS_L2"),
+        "",
+        _fmt_cpp_array(nn_model.intercepts_[1], "BIASES_L2"),
+        "",
+        _fmt_cpp_array(nn_model.coefs_[2], "WEIGHTS_OUT"),
+        "",
+        _fmt_cpp_array(nn_model.intercepts_[2], "BIASES_OUT"),
+        "",
+        "} // namespace DrivePrintWeights",
+        "",
+    ])
+    os.makedirs(os.path.dirname(os.path.abspath(header_path)), exist_ok=True)
+    with open(header_path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+# ============================================================================
+# MAIN ENTRYPOINT
+# ============================================================================
 
 def main():
-    firmware_data_dir = os.path.join(FIRMWARE_DIR, "Data")
-    print("[*] Training Physical RC Vehicle TinyML Model from MicroSD Card Data:")
-    print(f"    Source Folder : {firmware_data_dir}")
+    """
+    Runs the full training, OOF calibration, Track U evaluation, figure generation,
+    and C++17 weight-export pipeline for ESP32-WROVER deployment.
+    """
+    firmware_dir = os.path.dirname(os.path.abspath(__file__))
+    parser = argparse.ArgumentParser(description="DrivePrint ESP32 Training, Evaluation & Export Pipeline")
+    parser.add_argument("--data-dir", default=os.path.join(firmware_dir, "Data"), help="Dataset directory (default: firmware/Data)")
+    parser.add_argument("--out-dir", default=firmware_dir, help="Output directory for figures and .pkl bundle")
+    parser.add_argument("--no-header-export", action="store_true", help="Skip overwriting firmware/include/DrivePrintModelWeights.h")
+    args = parser.parse_args()
 
     try:
-        train_model.main(
-            data_root=firmware_data_dir,
-            output_dir=FIRMWARE_DIR,
-            prefix="esp32",
-            model_filename="driveprint_esp32_model.pkl",
-            export_to_esp32=True,
-        )
+        train_df, closed_df, open_df = load_datasets(args.data_dir)
     except (FileNotFoundError, ValueError) as exc:
-        print(f"\n[!] Dataset not ready: {exc}")
-        print("    Copy your recorded CSV files from the MicroSD '/Data' folder into:")
-        print(f"      - {os.path.join(firmware_data_dir, 'Training Data')}")
-        print(f"      - {os.path.join(firmware_data_dir, 'eval Data', 'Authorized_D_data')}")
-        print(f"      - {os.path.join(firmware_data_dir, 'eval Data', 'Closed Set')}")
-        print(f"      - {os.path.join(firmware_data_dir, 'eval Data', 'Open Set')} (optional)")
+        print(f"[!] Dataset not ready in '{args.data_dir}': {exc}")
+        print("    Copy your recorded MicroSD '/Data' CSV files into:")
+        print(f"      - {os.path.join(args.data_dir, 'Training Data')}")
+        print(f"      - {os.path.join(args.data_dir, 'eval Data', 'Authorized_U_data')}")
+        print(f"      - {os.path.join(args.data_dir, 'eval Data', 'Closed Set')}")
+        print(f"      - {os.path.join(args.data_dir, 'eval Data', 'Open Set')} (optional)")
         sys.exit(1)
+
+    # Extract 16-D active windows with exact chronological stride indices
+    X_tr, y_tr, g_tr, s_tr = extract_windows(train_df, return_strides=True)
+    X_cl, y_cl, g_cl, s_cl = extract_windows(closed_df, return_strides=True)
+    has_open = open_df is not None
+    if has_open:
+        X_op, y_op, g_op, s_op = extract_windows(open_df, return_strides=True)
+        if len(X_op) == 0 or len(np.unique(y_op)) < 2:
+            has_open = False
+            X_op = y_op = g_op = s_op = None
+    else:
+        X_op = y_op = g_op = s_op = None
+
+    # Fit final StandardScaler and class-balanced MLP exclusively on Tracks A & B
+    scaler = StandardScaler()
+    X_tr_s = scaler.fit_transform(X_tr)
+    nn_model = MLPClassifier(hidden_layer_sizes=(32, 16), alpha=0.15, max_iter=500, random_state=42)
+    nn_model.fit(X_tr_s, y_tr, sample_weight=compute_sample_weight("balanced", y_tr))
+
+    # Calibrate and lock thresholds strictly on Purged 5-Fold OOF scores (Tracks A & B only)
+    c1 = list(nn_model.classes_).index(1)
+    p_oof = compute_oof_probs(X_tr, y_tr, g_tr, s_tr)
+    single_th = calibrate_threshold(y_tr, p_oof)
+    locked_th = calibrate_threshold(y_tr, rolling_probs(g_tr, p_oof))
+
+    # One-shot blind evaluation on Unseen Track U
+    p_cl = nn_model.predict_proba(scaler.transform(X_cl))[:, c1]
+    r_cl = rolling_probs(g_cl, p_cl)
+    cl_res = eval_scores_at_th(y_cl, r_cl, locked_th)
+
+    if has_open:
+        p_op = nn_model.predict_proba(scaler.transform(X_op))[:, c1]
+        r_op = rolling_probs(g_op, p_op)
+        op_res = eval_scores_at_th(y_op, r_op, locked_th)
+    else:
+        p_op = r_op = op_res = None
+
+    # 1. Primary Evaluation Table (Table II / Table IV)
+    summary_rows = [
+        ("Balanced Accuracy", f"{cl_res['bal']:.1f}%", f"{op_res['bal']:.1f}%" if has_open else "N/A"),
+        ("False Acceptance Rate (FAR)", f"{cl_res['far']:.1f}%", f"{op_res['far']:.1f}%" if has_open else "N/A"),
+        ("False Rejection Rate (FRR)", f"{cl_res['frr']:.1f}%", f"{op_res['frr']:.1f}%" if has_open else "N/A"),
+        ("ROC-AUC", f"{cl_res['auc']:.3f}", f"{op_res['auc']:.3f}" if has_open else "N/A"),
+        ("Equal Error Rate (EER)", f"{cl_res['eer']:.1f}%", f"{op_res['eer']:.1f}%" if has_open else "N/A"),
+    ]
+    print(f"\nESP32 Prototype Evaluation on Unseen Track U (Frozen tau = {locked_th:.2f})")
+    print("-" * 74)
+    print(f"{'Metric':<30} | {'Closed-Set (Track U)':<20} | {'Open-Set (Track U)'}")
+    print("-" * 74)
+    for m_name, m_cl, m_op in summary_rows:
+        print(f"{m_name:<30} | {m_cl:<20} | {m_op}")
+    print("-" * 74)
+
+    # 2. Hardware-Matched Guard-Mode Evaluation (4-Win Mean + K=8 + +0.10 Hysteresis)
+    sp_hcl, pr_hcl = evaluate_guard_mode(g_cl, s_cl, p_cl, locked_th)
+    _, bal_hc, far_hc, frr_hc = compute_metrics(y_cl, pr_hcl)
+    eer_hc, _ = compute_eer(y_cl, sp_hcl)
+    fpr_hc, tpr_hc, _ = roc_curve(y_cl, sp_hcl)
+    auc_hc = auc(fpr_hc, tpr_hc)
+
+    print(f"\nHardware-Matched Guard Mode (4-Win + K=8 + +0.10 Hysteresis @ tau = {locked_th:.2f})")
+    print("-" * 72)
+    print(f"{'Set':<16} | {'Bal. Acc':<9} | {'FAR':<8} | {'FRR':<8} | {'EER':<8} | {'ROC-AUC'}")
+    print("-" * 72)
+    print(f"{'Closed-Set':<16} | {bal_hc:>7.1f}%  | {far_hc:>6.1f}% | {frr_hc:>6.1f}% | {eer_hc:>6.1f}% | {auc_hc:>7.3f}")
+    if has_open:
+        sp_hop, pr_hop = evaluate_guard_mode(g_op, s_op, p_op, locked_th)
+        _, bal_ho, far_ho, frr_ho = compute_metrics(y_op, pr_hop)
+        eer_ho, _ = compute_eer(y_op, sp_hop)
+        fpr_ho, tpr_ho, _ = roc_curve(y_op, sp_hop)
+        auc_ho = auc(fpr_ho, tpr_ho)
+        print(f"{'Open-Set':<16} | {bal_ho:>7.1f}%  | {far_ho:>6.1f}% | {frr_ho:>6.1f}% | {eer_ho:>6.1f}% | {auc_ho:>7.3f}")
+    print("-" * 72)
+
+    # 3. Table I Cohort Active-Window Counts + Per-Driver Breakdown on Unseen Track U
+    tr_auth_w = int(np.sum(y_tr == 1))
+    tr_imp_w = int(np.sum(y_tr == 0))
+    cl_auth_w = int(np.sum(y_cl == 1))
+    cl_imp_w = int(np.sum(y_cl == 0))
+    op_imp_w = int(np.sum(y_op == 0)) if has_open else 0
+    tot_auth_w = tr_auth_w + cl_auth_w
+    tot_cl_w = tr_imp_w + cl_imp_w
+    tot_all_w = tot_auth_w + tot_cl_w + op_imp_w
+    print("\nTable I Active-Window Counts (Tracks A+B+U)")
+    print("-" * 74)
+    print(f"Authorized Driver               : {tot_auth_w} active windows (Train: {tr_auth_w}, Track U: {cl_auth_w})")
+    print(f"Closed-Set Impostors            : {tot_cl_w} active windows (Train: {tr_imp_w}, Track U: {cl_imp_w})")
+    print(f"Open-Set Impostors              : {op_imp_w} active windows (Track U: {op_imp_w})")
+    print(f"Total Cohort                    : {tot_all_w} active windows")
+    print("-" * 74)
+
+    print(f"\nPer-Driver Breakdown on Unseen Track U (Frozen tau = {locked_th:.2f})")
+    print("-" * 92)
+    print(f"{'Driver':<12} | {'Cohort':<20} | {'Runs':<4} | {'Act. Win':<8} | {'15-Win Err':<12} | {'Guard Err':<12} | {'Pair AUC'}")
+    print("-" * 92)
+    auth_r = r_cl[y_cl == 1]
+    seen_auth_printed = False
+    eval_sets = [("Closed-Set", closed_df, g_cl, y_cl, r_cl, pr_hcl)]
+    if has_open:
+        eval_sets.append(("Open-Set", open_df, g_op, y_op, r_op, pr_hop))
+    for set_lbl, df_e, g_e, y_e, r_e, pr_e in eval_sets:
+        fmap = {fid: str(sub["driver_name"].iloc[0]) for fid, sub in df_e.groupby("_file_id", sort=False)}
+        g_s = np.array([g[0] if isinstance(g, tuple) else str(g) for g in g_e])
+        drvs = np.array([fmap[g] for g in g_s])
+        for d in sorted(set(drvs)):
+            m = (drvs == d)
+            n_runs = len(set(g_s[m]))
+            n_win = int(np.sum(m))
+            if y_e[m][0] == 1:
+                if seen_auth_printed:
+                    continue
+                seen_auth_printed = True
+                e15 = np.mean(r_e[m] < locked_th) * 100.0
+                ehw = np.mean(pr_e[m] == 0) * 100.0
+                print(f"{d:<12} | {'Authorized':<20} | {n_runs:>4d} | {n_win:>8d} | {f'FRR {e15:5.1f}%':<12} | {f'FRR {ehw:5.1f}%':<12} | {'N/A'}")
+            else:
+                e15 = np.mean(r_e[m] >= locked_th) * 100.0
+                ehw = np.mean(pr_e[m] == 1) * 100.0
+                yp = np.concatenate([np.ones(len(auth_r)), np.zeros(n_win)])
+                sp = np.concatenate([auth_r, r_e[m]])
+                fpd, tpd, _ = roc_curve(yp, sp)
+                print(f"{d:<12} | {f'{set_lbl} Impostor':<20} | {n_runs:>4d} | {n_win:>8d} | {f'FAR {e15:5.1f}%':<12} | {f'FAR {ehw:5.1f}%':<12} | {auc(fpd, tpd):.3f}")
+    print("-" * 92)
+
+    # 4. Generate All 4 Minimalist Figures + Ablation & Feature Importance Tables
+    os.makedirs(args.out_dir, exist_ok=True)
+    roc_path = save_minimal_roc(y_cl, r_cl, cl_res, y_op, r_op, op_res, args.out_dir)
+    abl_path = run_ablation_study(
+        train_df, closed_df, open_df,
+        X_tr, y_tr, g_tr, s_tr,
+        X_cl, y_cl, g_cl, s_cl,
+        X_op, y_op, g_op,
+        p_cl, p_op, single_th,
+        cl_res, op_res, args.out_dir,
+    )
+    fi_path = run_feature_importance(nn_model, scaler, closed_df, open_df, args.out_dir)
+    pt_path, handoff_stats = save_minimal_handoff_pt(closed_df, open_df, nn_model, scaler, locked_th, args.out_dir)
+
+    if handoff_stats is not None:
+        if handoff_stats["median_s"] is not None:
+            print(
+                f"\nUnbiased Mid-Drive Handoff Alert Time (Table III): "
+                f"Median = {handoff_stats['median_s']:.2f} s | Mean = {handoff_stats['mean_s']:.2f} s "
+                f"({handoff_stats['detected']}/{handoff_stats['total']} blind 20 s takeovers detected)"
+            )
+        else:
+            print(f"\nUnbiased Mid-Drive Handoff Alert Time: 0/{handoff_stats['total']} takeovers detected")
+
+    # 5. Serialize Bundle & Export C++17 Header for ESP32 Flash
+    auth_drivers = train_df[train_df["is_authorized"] == 1]["driver_name"].unique()
+    auth_name = str(auth_drivers[0]) if len(auth_drivers) > 0 else "Owner"
+    pkl_path = os.path.join(args.out_dir, "driveprint_esp32_model.pkl")
+    joblib.dump(
+        {
+            "nn_model": nn_model,
+            "scaler": scaler,
+            "threshold_nn": float(locked_th),
+            "single_th_nn": float(single_th),
+            "window_size": WINDOW_SIZE,
+            "stride_size": STRIDE_SIZE,
+            "sampling_rate_hz": SAMPLING_RATE_HZ,
+            "authorized_driver": auth_name,
+        },
+        pkl_path,
+    )
+
+    if not args.no_header_export:
+        header_path = os.path.join(firmware_dir, "include", "DrivePrintModelWeights.h")
+        export_esp32_header(nn_model, scaler, locked_th, single_th, auth_name, header_path)
+        print(f"Exported C++ weights -> {header_path}")
+
+    print(f"Saved figures -> {roc_path}, {pt_path}, {abl_path}, {fi_path}")
 
 
 if __name__ == "__main__":

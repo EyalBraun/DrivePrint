@@ -52,10 +52,10 @@ def prompt_collection_metadata():
         print("[!] Please enter 1 (Yes) or 0 (No).")
 
     while True:
-        track_name = input("Track (A, B, or D): ").strip().upper()
-        if track_name in ("A", "B", "D"):
+        track_name = input("Track (A, B, or U): ").strip().upper()
+        if track_name in ("A", "B", "U"):
             break
-        print("[!] Please enter A, B, or D.")
+        print("[!] Please enter A, B, or U.")
 
     while True:
         raw_set = input("Closed/Open (closed / open): ").strip().lower()
@@ -79,21 +79,21 @@ def resolve_output_destination(base_data_dir, driver_name, is_auth, track_name, 
     Routes the recording into the structured split hierarchy under sim/Data/ and
     generates a collision-safe filename:
       - Tracks A & B (closed-set drivers) -> Training Data/
-      - Track D (authorized owner)        -> eval Data/Authorized_D_data/
-      - Track D (seen impostors)          -> eval Data/Closed Set/
+      - Track U (authorized owner)        -> eval Data/Authorized_U_data/
+      - Track U (seen impostors)          -> eval Data/Closed Set/
       - Unseen impostors (open set)       -> eval Data/Open Set/
     Authorized sessions automatically increment _Run<N> per track across folders.
     """
     if is_auth == 1:
-        if track_name == "D":
-            target_dir = os.path.join(base_data_dir, "eval Data", "Authorized_D_data")
+        if track_name == "U":
+            target_dir = os.path.join(base_data_dir, "eval Data", "Authorized_U_data")
         else:
             target_dir = os.path.join(base_data_dir, "Training Data")
     else:
         if set_type == "open":
             target_dir = os.path.join(base_data_dir, "eval Data", "Open Set")
         else:
-            if track_name == "D":
+            if track_name == "U":
                 target_dir = os.path.join(base_data_dir, "eval Data", "Closed Set")
             else:
                 target_dir = os.path.join(base_data_dir, "Training Data")
@@ -119,10 +119,11 @@ def resolve_output_destination(base_data_dir, driver_name, is_auth, track_name, 
         run_num = 1
         base_filename = f"driveprint_{driver_name}_Track{track_name}"
         filepath = os.path.join(target_dir, f"{base_filename}.csv")
-        # Append numeric suffix if another unauthorized guest shares the same name and track
+        # Increment numeric suffix and run_num if another session shares the same name and track
         suffix = 2
         while os.path.exists(filepath):
             filepath = os.path.join(target_dir, f"{base_filename}_{suffix}.csv")
+            run_num = suffix
             suffix += 1
 
     return filepath, run_num

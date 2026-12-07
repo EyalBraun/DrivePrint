@@ -7,7 +7,10 @@
  *                                       writing into the exact `Training Data/` & `eval Data/` layout.
  *  2. `DATA_COLLECTION_MODE == false` : Real-time onboard TinyML driver authentication guard running
  *                                       every 0.5 seconds alongside deterministic 20 Hz actuator control
- *                                       and an asynchronous FreeRTOS passive-buzzer alarm task.
+ *                                       and an asynchronous FreeRTOS Core 0 passive-buzzer alarm task.
+ *
+ * Power note: The Wi-Fi radio is intentionally never initialized to reduce ESP32-WROVER
+ * peak current draw and avoid voltage droop on the shared 5.7 V regulated rail.
  */
 
 #include <Arduino.h>
@@ -165,10 +168,11 @@ void tickLiveGuard20Hz() {
     const bool connected = ps5.isConnected();
     const bool triangle = connected && ps5.Triangle();
 
-    // Triangle button manually resets guard state and silences active alarm
+    // Triangle button manually resets guard state, derivative history, and active alarm
     if (triangle && !previousTriangle) {
         biometricGuard.reset();
         g_alarmBuzzing = false;
+        hasPreviousSample = false;
         Serial.println("[GUARD] Manual state reset via Triangle button.");
     }
     previousTriangle = triangle;
@@ -265,7 +269,7 @@ bool isOpenSetConfigured() {
 
 char normalizedTrackChar() {
     const char t = static_cast<char>(toupper(static_cast<unsigned char>(SESSION_TRACK)));
-    if (t != 'A' && t != 'B' && t != 'D') return 'A';
+    if (t != 'A' && t != 'B' && t != 'U') return 'A';
     return t;
 }
 
@@ -282,7 +286,7 @@ bool initializeSdHierarchy() {
     ok &= ensureDirectoryExists(SD_DATA_ROOT);
     ok &= ensureDirectoryExists(SD_DATA_ROOT "/Training Data");
     ok &= ensureDirectoryExists(SD_DATA_ROOT "/eval Data");
-    ok &= ensureDirectoryExists(SD_DATA_ROOT "/eval Data/Authorized_D_data");
+    ok &= ensureDirectoryExists(SD_DATA_ROOT "/eval Data/Authorized_U_data");
     ok &= ensureDirectoryExists(SD_DATA_ROOT "/eval Data/Closed Set");
     ok &= ensureDirectoryExists(SD_DATA_ROOT "/eval Data/Open Set");
     return ok;
@@ -294,14 +298,14 @@ bool initializeSdHierarchy() {
 String resolveTargetFolder() {
     const char track = normalizedTrackChar();
     if (SESSION_IS_AUTHORIZED == 1) {
-        return (track == 'D')
-            ? String(SD_DATA_ROOT "/eval Data/Authorized_D_data")
+        return (track == 'U')
+            ? String(SD_DATA_ROOT "/eval Data/Authorized_U_data")
             : String(SD_DATA_ROOT "/Training Data");
     }
     if (isOpenSetConfigured()) {
         return String(SD_DATA_ROOT "/eval Data/Open Set");
     }
-    return (track == 'D')
+    return (track == 'U')
         ? String(SD_DATA_ROOT "/eval Data/Closed Set")
         : String(SD_DATA_ROOT "/Training Data");
 }
@@ -347,8 +351,8 @@ String buildSessionFilePath(uint32_t& outRunNumber) {
 
     if (SESSION_IS_AUTHORIZED == 1) {
         uint32_t highest = findMaxAuthorizedRunInDir(SD_DATA_ROOT "/Training Data", SESSION_DRIVER_NAME, track);
-        uint32_t highestD = findMaxAuthorizedRunInDir(SD_DATA_ROOT "/eval Data/Authorized_D_data", SESSION_DRIVER_NAME, track);
-        if (highestD > highest) highest = highestD;
+        uint32_t highestU = findMaxAuthorizedRunInDir(SD_DATA_ROOT "/eval Data/Authorized_U_data", SESSION_DRIVER_NAME, track);
+        if (highestU > highest) highest = highestU;
 
         outRunNumber = highest + 1;
         char pathBuf[192];

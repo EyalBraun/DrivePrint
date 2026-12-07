@@ -1,21 +1,33 @@
-# Byte-compiled / optimized / DLL files
+# Python build & virtual environment caches
 __pycache__/
 *.py[cod]
 *$py.class
+.venv/
+venv/
 
-# Recorded telemetry data and generated model/graph artifacts
+# Recorded driving telemetry datasets (kept private and local)
 sim/Data/
-sim/*.png
-sim/*.pkl
 firmware/Data/
-firmware/*.png
-firmware/*.pkl
+*.csv
+
+# Generated model bundles and figure artifacts
+*.pkl
+*.joblib
 *.png
 
-# Local documentation image drafts
-docs/
+# Local machine-specific firmware configuration (e.g., personal Bluetooth MAC)
+firmware/include/LocalConfig.h
 
-# PlatformIO & IDE local build caches
+# Local manuscript drafts and image assets
+docs/
+*.pdf
+*.docx
+*.doc
+
+# PlatformIO, IDE, and OS metadata
 .pio/
 .vscode/
 *.bak
+desktop.ini
+.DS_Store
+Thumbs.db
