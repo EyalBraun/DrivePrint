@@ -494,7 +494,8 @@ def run_ablation_study(
     Executes the four targeted pipeline ablations (A1-A4), prints a comparison table,
     and exports `esp32_ablation_study.png`:
       - A1: Remove derivative features (d_steering, d_throttle)
-      - A2: Remove track isolation (mix first half of Track U into training — leakage check)
+      - A2: Remove track isolation (strictly post-hoc diagnostic run after final evaluation
+            to quantify route-leakage inflation; never used for model weights or thresholds)
       - A3: Disable control-only idle filtering
       - A4: Bypass temporal probability smoothing (raw single 2.0 s window decisions)
     """
@@ -606,11 +607,16 @@ def run_feature_importance(nn_model, scaler, closed_df, open_df, out_dir):
     Quantifies relative ROC-AUC permutation importance across all 16 behavioral control
     features on deduplicated unseen Track U sessions and saves `esp32_feature_importance.png`.
     """
-    combined = pd.concat([closed_df, open_df], ignore_index=True) if open_df is not None else closed_df.copy()
-    if "_file_id" in combined.columns:
-        base = combined["_file_id"].apply(lambda s: str(s).split("::")[-1])
-        first = combined.groupby(base)["_file_id"].transform("first")
-        combined = combined[combined["_file_id"] == first].reset_index(drop=True)
+    # Deduplicate shared Authorized Track U sessions so each Track U recording is weighted once
+    if open_df is not None:
+        if "_file_id" in closed_df.columns and "_file_id" in open_df.columns:
+            seen_ids = set(closed_df["_file_id"].unique())
+            extra_open = open_df[~open_df["_file_id"].isin(seen_ids)]
+        else:
+            extra_open = open_df[open_df["is_authorized"] == 0]
+        combined = pd.concat([closed_df, extra_open], ignore_index=True)
+    else:
+        combined = closed_df.copy()
 
     X_u, y_u, _ = extract_windows(combined, filter_idle=True)
     perm = permutation_importance(nn_model, scaler.transform(X_u), y_u, scoring="roc_auc", n_repeats=20, random_state=42)
@@ -732,22 +738,33 @@ def _stream_pt(controls_3ch, nn_model, scaler, th):
     return np.array(times), np.array(smooth_p), states
 
 
-def save_minimal_handoff_pt(closed_df, open_df, nn_model, scaler, th, out_dir, phase_sec=20.0):
+def save_minimal_handoff_pt(
+    closed_df, open_df, nn_model, scaler, th, out_dir,
+    auth_sec=15.0, imp_sec=20.0, return_sec=15.0,
+):
     """
-    Evaluates unbiased mid-drive takeover detection latency across all non-overlapping
-    blind chronological active segments on Track U (zero model-guided slice selection
-    and zero state reset at takeover). Plots the representative median-latency trial
-    to `esp32_live_handoff_pt.png` and returns summary statistics.
+    Evaluates unbiased mid-drive takeover detection latency and owner-return recovery
+    across all non-overlapping blind chronological active segments on Track U
+    (zero model-guided slice selection and zero state reset at phase transitions):
+      - Phase 1 [0, auth_sec]                         : Authorized driver
+      - Phase 2 [auth_sec, auth_sec + imp_sec]        : Impostor takeover -> Alarm triggers
+      - Phase 3 [auth_sec + imp_sec, total_sec]       : Return to Authorized -> Alarm clears
+    Plots the representative median-latency trial to `esp32_live_handoff_pt.png`.
     """
-    n_p = int(phase_sec * SAMPLING_RATE_HZ)
-    auth_slices = _collect_blind_active_slices(closed_df[closed_df["is_authorized"] == 1], n_p)
+    t_takeover = float(auth_sec)
+    t_return = float(auth_sec + imp_sec)
+    n_auth = int(auth_sec * SAMPLING_RATE_HZ)
+    n_imp = int(imp_sec * SAMPLING_RATE_HZ)
+    n_ret = int(return_sec * SAMPLING_RATE_HZ)
+
+    auth_slices = _collect_blind_active_slices(closed_df[closed_df["is_authorized"] == 1], max(n_auth, n_ret))
 
     # Combine all Track U impostor streams (Closed-Set + Open-Set if present) blindly
     imp_frames = [closed_df[closed_df["is_authorized"] == 0]]
     if open_df is not None:
         imp_frames.append(open_df[open_df["is_authorized"] == 0])
     imp_all = pd.concat(imp_frames, ignore_index=True)
-    imp_slices = _collect_blind_active_slices(imp_all, n_p)
+    imp_slices = _collect_blind_active_slices(imp_all, n_imp)
 
     if not auth_slices or not imp_slices:
         return None, None
@@ -756,57 +773,157 @@ def save_minimal_handoff_pt(closed_df, open_df, nn_model, scaler, th, out_dir, p
     n_trials = min(len(auth_slices), len(imp_slices))
     trials = []
     for k in range(n_trials):
-        stream = np.vstack([auth_slices[k], imp_slices[k]])
+        a1 = auth_slices[k][:n_auth]
+        imp = imp_slices[k][:n_imp]
+        a2 = auth_slices[(k + 1) % len(auth_slices)][:n_ret]
+        stream = np.vstack([a1, imp, a2])
         times, smooth_p, states = _stream_pt(stream, nn_model, scaler, th)
-        alarm_idx = [i for i in range(len(times)) if times[i] >= phase_sec and states[i] == "ALARM"]
+
+        # Strict phase boundaries: Phase 1 is t <= t_takeover, Phase 2 is t_takeover < t <= t_return,
+        # and Phase 3 is t > t_return (preventing the last Authorized window at t_takeover from
+        # being counted as a 0.0 s impostor takeover detection).
+        clean_p1 = not any(times[i] <= t_takeover and states[i] == "ALARM" for i in range(len(times)))
+        alarm_idx = [i for i in range(len(times)) if t_takeover < times[i] <= t_return and states[i] == "ALARM"]
         t_alarm = float(times[alarm_idx[0]]) if alarm_idx else None
-        latency = (t_alarm - phase_sec) if t_alarm is not None else None
-        trials.append((latency, t_alarm, alarm_idx[0] if alarm_idx else None, times, smooth_p))
+        latency = (t_alarm - t_takeover) if t_alarm is not None else None
+
+        # Detect when the alarm clears after the controller returns to the authorized owner
+        al_at_return = any(t_return - 1.5 <= times[i] <= t_return and states[i] == "ALARM" for i in range(len(times)))
+        clear_idx = [i for i in range(len(times)) if times[i] > t_return and states[i] == "AUTHORIZED"] if (t_alarm is not None and al_at_return) else []
+        t_clear = float(times[clear_idx[0]]) if clear_idx else None
+        clear_lat = (t_clear - t_return) if t_clear is not None else None
+
+        trials.append((
+            latency, t_alarm, alarm_idx[0] if alarm_idx else None,
+            clear_lat, t_clear, clear_idx[0] if clear_idx else None,
+            clean_p1, times, smooth_p, states,
+        ))
 
     detected = [tr for tr in trials if tr[0] is not None]
     if detected:
         detected.sort(key=lambda tr: tr[0])
-        median_trial = detected[len(detected) // 2]
+        # All summary statistics are computed strictly across ALL blind trials (zero filtering)
+        med_lat = float(np.median([tr[0] for tr in detected]))
+        with_return = [tr for tr in detected if tr[3] is not None and tr[6]]
+        if not with_return:
+            with_return = [tr for tr in detected if tr[3] is not None]
+        if with_return:
+            median_trial = min(with_return, key=lambda tr: abs(tr[0] - med_lat))
+        else:
+            median_trial = detected[len(detected) // 2]
         latencies = [tr[0] for tr in detected]
+        clear_lats = [tr[3] for tr in detected if tr[3] is not None]
         stats = {
-            "median_s": float(np.median(latencies)),
+            "median_s": med_lat,
             "mean_s": float(np.mean(latencies)),
+            "clear_median_s": float(np.median(clear_lats)) if clear_lats else None,
             "detected": len(detected),
             "total": len(trials),
         }
     else:
         median_trial = trials[0]
-        stats = {"median_s": None, "mean_s": None, "detected": 0, "total": len(trials)}
+        stats = {"median_s": None, "mean_s": None, "clear_median_s": None, "detected": 0, "total": len(trials)}
 
-    latency, t_alarm, al_i, times, smooth_p = median_trial
+    latency, t_alarm, al_i, clear_lat, t_clear, cl_i, _, times, smooth_p, states = median_trial
+    t_start, t_end = float(times[0]), float(times[-1])
 
-    # Minimalist p(t) trace for the representative median-latency blind handoff
-    fig, ax = plt.subplots(figsize=(6.8, 3.4))
-    ax.plot(times, smooth_p, color="#0f172a", linewidth=2.0, zorder=4)
-    ax.axhline(th, color="#64748b", linestyle="--", linewidth=1.1, zorder=2)
-    ax.text(float(times[-1]) - 0.3, th + 0.03, f"τ = {th:.2f}", ha="right", va="bottom", fontsize=8.8, color="#475569")
+    # Publication-grade minimalist 3-phase p(t) trace: Authorized -> Impostor -> Authorized
+    fig, ax = plt.subplots(figsize=(7.6, 3.8))
 
-    ax.axvline(phase_sec, color="#475569", linestyle=":", linewidth=1.2, zorder=3)
-    ax.text(phase_sec - 0.5, 1.05, "Authorized", ha="right", va="bottom", fontsize=8.8, color="#475569")
-    ax.text(phase_sec + 0.5, 1.05, f"Takeover ({phase_sec:.0f} s)", ha="left", va="bottom", fontsize=8.8, color="#0f172a")
+    # Top regime strip cleanly labeling who is currently in control of each segment
+    bar_y0, bar_y1 = 1.055, 1.155
+    bar_mid = 0.5 * (bar_y0 + bar_y1)
+    regimes = [
+        (t_start, t_takeover, "Authorized Driver", "#f1f5f9", "#1e293b"),
+        (t_takeover, t_return, "Impostor Driver", "#fee2e2", "#991b1b"),
+        (t_return, t_end, "Authorized Driver", "#f1f5f9", "#1e293b"),
+    ]
+    for x0, x1, label, bg_col, txt_col in regimes:
+        ax.add_patch(plt.Rectangle((x0, bar_y0), x1 - x0, bar_y1 - bar_y0,
+                                   facecolor=bg_col, edgecolor="none", zorder=1))
+        ax.text(0.5 * (x0 + x1), bar_mid, label, ha="center", va="center",
+                fontsize=8.8, fontweight="bold", color=txt_col, zorder=5)
 
+    # Shade entire sub-threshold region as Alert Zone (no numeric threshold value displayed)
+    ax.axhspan(0.0, th, color="#ef4444", alpha=0.075, zorder=0)
+    ax.fill_between(
+        times, smooth_p, th, where=(smooth_p <= th), interpolate=True,
+        color="#ef4444", alpha=0.16, zorder=2,
+    )
+    ax.axhline(th, color="#b91c1c", linestyle="--", linewidth=1.15, alpha=0.72, zorder=3)
+
+    # Subtle direct labels for the decision threshold line and shaded alert zone
+    ax.text(
+        t_start + 0.6, th + 0.025, "Decision Threshold",
+        ha="left", va="bottom", fontsize=8.0, fontweight="medium", color="#991b1b", alpha=0.88,
+        bbox=dict(facecolor="white", edgecolor="none", pad=0.8, alpha=0.78), zorder=5,
+    )
+    ax.text(
+        t_start + 0.6, 0.055, "Alert Zone",
+        ha="left", va="bottom", fontsize=8.3, fontweight="bold", color="#b91c1c", alpha=0.82,
+        zorder=5,
+    )
+
+    # Vertical phase dividers
+    ax.axvline(t_takeover, ymin=0.0, ymax=1.0, color="#64748b", linestyle=":", linewidth=1.15, zorder=3)
+    ax.axvline(t_return, ymin=0.0, ymax=1.0, color="#64748b", linestyle=":", linewidth=1.15, zorder=3)
+
+    # Main confidence trajectory p(t)
+    ax.plot(times, smooth_p, color="#0f172a", linewidth=2.1, zorder=4)
+
+    # Highlight active buzzer-alert segment cleanly along the curve (meeting the Cleared dot seamlessly)
+    alarm_mask = np.array([st == "ALARM" for st in states], dtype=bool)
+    if np.any(alarm_mask):
+        alarm_draw = alarm_mask.copy()
+        for idx in range(len(states) - 1):
+            if states[idx] == "ALARM" and states[idx + 1] == "AUTHORIZED":
+                alarm_draw[idx + 1] = True
+        p_alarm_curve = np.where(alarm_draw, smooth_p, np.nan)
+        ax.plot(times, p_alarm_curve, color="#dc2626", linewidth=2.3, zorder=5)
+
+    # Clean Alert trigger marker (no elapsed-time text)
     if t_alarm is not None and al_i is not None:
         p_al = float(smooth_p[al_i])
-        ax.scatter([t_alarm], [p_al], color="#dc2626", s=45, zorder=6)
-        ax.text(
-            t_alarm + 0.5, min(p_al + 0.08, th - 0.08) if p_al < th - 0.16 else max(p_al - 0.10, 0.02),
-            f"Alert (+{latency:.1f} s)",
-            ha="left", va="bottom", fontsize=8.8, fontweight="bold", color="#dc2626",
-            bbox=dict(facecolor="white", edgecolor="none", pad=1.2, alpha=0.88),
-            zorder=7,
+        ax.scatter([t_alarm], [p_al], color="#dc2626", edgecolor="white", linewidth=1.0, s=56, zorder=7)
+        al_tx = max(t_takeover + 0.8, t_alarm - 1.2) if (t_alarm - t_takeover) > 4.0 else t_alarm + 1.2
+        al_ty = min(th - 0.06, p_al + 0.14) if p_al < th - 0.14 else max(0.05, p_al - 0.14)
+        ax.annotate(
+            "Alert",
+            xy=(t_alarm, p_al),
+            xytext=(al_tx, al_ty),
+            ha="center", va="center",
+            fontsize=8.6, fontweight="bold", color="#dc2626",
+            bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#fca5a5", linewidth=0.8, alpha=0.95),
+            arrowprops=dict(arrowstyle="-", color="#dc2626", lw=0.9, shrinkA=2, shrinkB=4),
+            zorder=8,
         )
 
-    ax.set_xlim(float(times[0]), float(times[-1]))
-    ax.set_ylim(-0.03, 1.14)
+    # Clean Recovery / Cleared marker (no elapsed-time text)
+    if t_clear is not None and cl_i is not None:
+        p_cl_val = float(smooth_p[cl_i])
+        ax.scatter([t_clear], [p_cl_val], color="#059669", edgecolor="white", linewidth=1.0, s=56, zorder=7)
+        cl_tx = min(t_end - 2.8, t_clear + 4.2)
+        cl_ty = max(th + 0.11, min(0.86, p_cl_val - 0.10)) if p_cl_val > 0.72 else min(0.95, p_cl_val + 0.12)
+        ax.annotate(
+            "Cleared",
+            xy=(t_clear, p_cl_val),
+            xytext=(cl_tx, cl_ty),
+            ha="center", va="center",
+            fontsize=8.6, fontweight="bold", color="#059669",
+            bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#6ee7b7", linewidth=0.8, alpha=0.95),
+            arrowprops=dict(arrowstyle="-", color="#059669", lw=0.9, shrinkA=2, shrinkB=4),
+            zorder=8,
+        )
+
+    ax.set_xlim(t_start, t_end)
+    ax.set_ylim(0.0, 1.16)
     ax.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
-    ax.set_xlabel("Time t (s)", fontsize=9.8, color="#0f172a")
-    ax.set_ylabel("Confidence p(t)", fontsize=9.8, color="#0f172a")
+    ax.set_xlabel("Time t (s)", fontsize=9.8, fontweight="medium", color="#0f172a", labelpad=6)
+    ax.set_ylabel("Authorization Confidence p(t)", fontsize=9.8, fontweight="medium", color="#0f172a", labelpad=6)
     _style_minimal_axes(ax, "y")
+    ax.spines["bottom"].set_color("#94a3b8")
+    ax.spines["left"].set_color("#94a3b8")
+    ax.spines["left"].set_bounds(0.0, 1.0)
     plt.tight_layout()
 
     path = os.path.join(out_dir, "esp32_live_handoff_pt.png")
@@ -1048,10 +1165,11 @@ def main():
 
     if handoff_stats is not None:
         if handoff_stats["median_s"] is not None:
+            clr_txt = f" | Recovery Clear Median = {handoff_stats['clear_median_s']:.2f} s" if handoff_stats.get("clear_median_s") is not None else ""
             print(
                 f"\nUnbiased Mid-Drive Handoff Alert Time (Table III): "
-                f"Median = {handoff_stats['median_s']:.2f} s | Mean = {handoff_stats['mean_s']:.2f} s "
-                f"({handoff_stats['detected']}/{handoff_stats['total']} blind 20 s takeovers detected)"
+                f"Median = {handoff_stats['median_s']:.2f} s | Mean = {handoff_stats['mean_s']:.2f} s{clr_txt} "
+                f"({handoff_stats['detected']}/{handoff_stats['total']} blind takeovers detected)"
             )
         else:
             print(f"\nUnbiased Mid-Drive Handoff Alert Time: 0/{handoff_stats['total']} takeovers detected")

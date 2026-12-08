@@ -4,7 +4,7 @@
 
 namespace DrivePrintWeights {
 
-constexpr const char* AUTHORIZED_DRIVER = "Eyal";
+constexpr const char* AUTHORIZED_DRIVER = "Owner";
 constexpr int INPUT_DIM  = 16;
 constexpr int HIDDEN1_DIM = 32;
 constexpr int HIDDEN2_DIM = 16;

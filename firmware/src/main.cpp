@@ -164,6 +164,11 @@ void driveVehicleActuators(float normThrottle, float normBrake, float normSteeri
 DrivePrintBiometricGuard biometricGuard;
 bool previousTriangle = false;
 
+/**
+ * @brief Executes one 20 Hz real-time biometric guard cycle: reads PlayStation inputs,
+ *        computes first-order derivatives, evaluates the TinyML window every 0.5 s,
+ *        updates buzzer alarm state, and actuates steering/ESC outputs.
+ */
 void tickLiveGuard20Hz() {
     const bool connected = ps5.isConnected();
     const bool triangle = connected && ps5.Triangle();
@@ -241,6 +246,7 @@ String trialPath;
 bool previousCircle = false;
 bool previousCross = false;
 
+/** @brief Plays a 4-tone ascending chime signaling clean 5-minute recording completion. */
 void beepTrialComplete() {
     safeBeep(2000, 180);
     delay(80);
@@ -251,28 +257,33 @@ void beepTrialComplete() {
     safeBeep(3100, 450);
 }
 
+/** @brief Plays a 2-tone confirmation chime when a new MicroSD recording begins. */
 void beepTrialStarted() {
     safeBeep(2200, 140);
     delay(60);
     safeBeep(2600, 140);
 }
 
+/** @brief Plays a low double-beep on SD error or manual early trial cancellation. */
 void beepError() {
     safeBeep(550, 250);
     delay(100);
     safeBeep(550, 250);
 }
 
+/** @brief Returns true if the current session targets the zero-shot Open-Set cohort. */
 bool isOpenSetConfigured() {
     return (strcasecmp(SESSION_SET_TYPE, "open") == 0) || (strcasecmp(SESSION_SET_TYPE, "o") == 0);
 }
 
+/** @brief Normalizes `SESSION_TRACK` to uppercase {'A', 'B', 'U'}, defaulting to 'A'. */
 char normalizedTrackChar() {
     const char t = static_cast<char>(toupper(static_cast<unsigned char>(SESSION_TRACK)));
     if (t != 'A' && t != 'B' && t != 'U') return 'A';
     return t;
 }
 
+/** @brief Ensures `path` exists on MicroSD, creating the directory if missing. */
 bool ensureDirectoryExists(const char* path) {
     if (SD_MMC.exists(path)) return true;
     return SD_MMC.mkdir(path);
@@ -369,6 +380,7 @@ String buildSessionFilePath(uint32_t& outRunNumber) {
         uint32_t suffix = 2;
         while (SD_MMC.exists(candidate.c_str())) {
             candidate = String(baseBuf) + "_" + String(suffix) + ".csv";
+            outRunNumber = suffix;
             suffix++;
         }
         return candidate;
@@ -466,6 +478,9 @@ bool startTrial() {
     return true;
 }
 
+/**
+ * @brief Appends a single 20 Hz telemetry row to the active MicroSD CSV and flushes periodically.
+ */
 void writeSample(float timestamp_s, float throttle, float brake, float steering,
                  float dThrottle, float dSteering) {
     if (!trialActive || !trialFile) return;
@@ -489,6 +504,10 @@ void writeSample(float timestamp_s, float throttle, float brake, float steering,
     }
 }
 
+/**
+ * @brief Executes one 20 Hz MicroSD enrollment-mode tick: handles CIRCLE/CROSS controls,
+ *        drives actuators, logs 5-channel control telemetry, and auto-finalizes at 5 minutes.
+ */
 void tickDataCollector20Hz() {
     const uint32_t now = millis();
     const bool connected = ps5.isConnected();
