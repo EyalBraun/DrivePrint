@@ -14,6 +14,7 @@ import os
 import sys
 import glob
 import time
+import errno
 import socket
 import struct
 import threading
@@ -22,6 +23,12 @@ from collections import deque
 import joblib
 import numpy as np
 import pandas as pd
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 try:
     import winsound
@@ -34,7 +41,9 @@ try:
     colorama_init(autoreset=True)
 except ImportError:
     class _DummyColor:
+        """No-op ANSI color fallback when `colorama` is not installed."""
         def __getattr__(self, _):
+            """Returns an empty ANSI code string for any requested color attribute."""
             return ""
     Fore = Back = Style = _DummyColor()
 
@@ -46,6 +55,34 @@ STRIDE_SECONDS = 0.5
 WINDOW_SIZE = int(WINDOW_SECONDS * SAMPLING_RATE_HZ)    # 40 samples (2.0 seconds)
 STRIDE_SIZE = int(STRIDE_SECONDS * SAMPLING_RATE_HZ)    # 10 samples (0.5 seconds)
 ALARM_CONSECUTIVE_WINDOWS = 8                           # 8 consecutive strides (4.0 s) to confirm impostor
+
+# Supported Forza "Data Out" Dash packet lengths:
+#   - 311 B: Forza Motorsport 7 Dash
+#   - 323 B: Forza Horizon 4 Dash
+#   - 324 B: Forza Horizon 5 Dash
+#   - 331 B: Forza Motorsport (2023) Dash (311 B layout + 20 B trailing tire wear / track ordinal)
+VALID_FORZA_SIZES = (311, 323, 324, 331)
+
+_TRANSIENT_UDP_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ECONNRESET", None),
+        getattr(errno, "EMSGSIZE", None),
+        getattr(errno, "WSAECONNRESET", None),
+        getattr(errno, "WSAEMSGSIZE", None),
+    )
+    if code is not None
+)
+_TRANSIENT_UDP_WINERRORS = frozenset((10040, 10054))  # WSAEMSGSIZE, WSAECONNRESET
+
+
+def _is_transient_udp_error(exc: OSError) -> bool:
+    """Returns True for transient UDP socket errors (WSAECONNRESET / WSAEMSGSIZE)."""
+    if isinstance(exc, ConnectionResetError):
+        return True
+    if getattr(exc, "winerror", None) in _TRANSIENT_UDP_WINERRORS:
+        return True
+    return exc.errno in _TRANSIENT_UDP_ERRNOS
 
 
 def extract_single_window_features(win_array: np.ndarray) -> np.ndarray:
@@ -113,17 +150,18 @@ def load_or_train_model():
 def parse_forza_udp_packet(data: bytes):
     """
     Parses a raw Forza "Data Out" UDP packet using control inputs only (no speed or GPS):
-      1. Forza Horizon 4/5 Dash format (324 bytes, includes 12-byte Horizon car block):
+      1. Forza Horizon 4/5 Dash format (323 or 324 bytes, includes 12-byte Horizon car block):
          - Throttle : uint8 @ byte 315 (0..255)
          - Brake    : uint8 @ byte 316 (0..255)
          - Steering : int8  @ byte 320 (-127..127)
-      2. Forza Motorsport Dash format (311 bytes):
+      2. Forza Motorsport 7 / Motorsport (2023) Dash format (311 or 331 bytes):
          - Throttle : uint8 @ byte 303
          - Brake    : uint8 @ byte 304
          - Steering : int8  @ byte 308
+    Rejects all other packet sizes (e.g., 232-byte Sled packets or non-Forza datagrams).
     """
     n = len(data)
-    if n < 311:
+    if n not in VALID_FORZA_SIZES:
         return False, 0.0, 0.0, 0.0
 
     is_race_on = struct.unpack_from("<i", data, 0)[0] == 1
@@ -132,13 +170,13 @@ def parse_forza_udp_packet(data: bytes):
     if not is_race_on:
         return False, 0.0, 0.0, 0.0
 
-    if n >= 324:
-        # Forza Horizon Dash packet (324 bytes)
+    if n in (323, 324):
+        # Forza Horizon 4/5 Dash packet (323 or 324 bytes)
         raw_accel = data[315]
         raw_brake = data[316]
         raw_steer = struct.unpack_from("<b", data, 320)[0]
     else:
-        # Forza Motorsport Dash packet (311 bytes)
+        # Forza Motorsport 7 / Motorsport (2023) Dash packet (311 or 331 bytes)
         raw_accel = data[303]
         raw_brake = data[304]
         raw_steer = struct.unpack_from("<b", data, 308)[0]
@@ -159,6 +197,7 @@ def trigger_alarm_beep(async_beep=True):
         return
 
     def _beep():
+        """Plays a 950 Hz 200 ms tone via Windows `winsound`."""
         try:
             winsound.Beep(950, 200)
         except Exception:
@@ -177,10 +216,12 @@ class LiveHUDWindow:
     along with live buzzer status. Falls back gracefully to terminal-only mode if Tkinter is unavailable.
     """
     def __init__(self, auth_driver_name="Owner", threshold=0.50):
+        """Creates the always-on-top Tkinter HUD window or disables GUI cleanly if unavailable."""
         self.auth_driver_name = auth_driver_name
         self.threshold = threshold
         self.enabled = False
         self.flash_toggle = False
+        self.root = None
         try:
             import tkinter as tk
             self.tk = tk
@@ -220,17 +261,41 @@ class LiveHUDWindow:
 
             self.enabled = True
         except Exception as exc:
+            if self.root is not None:
+                try:
+                    self.root.destroy()
+                except Exception:
+                    pass
+                self.root = None
             print(f"[!] GUI Overlay disabled ({exc}). Running in Terminal HUD mode.")
             self.enabled = False
 
-    def _on_close(self):
+    def close(self):
+        """Destroys the Tkinter HUD window cleanly if it is still open."""
         self.enabled = False
+        if self.root is not None:
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+            self.root = None
+
+    def _on_close(self):
+        """Handles user closing the overlay window while keeping terminal monitoring active."""
+        self.close()
+
+    def pump_events(self):
+        """Processes pending Tkinter UI events without altering the displayed guard state."""
+        if not self.enabled:
+            return
         try:
-            self.root.destroy()
+            self.root.update_idletasks()
+            self.root.update()
         except Exception:
-            pass
+            self.enabled = False
 
     def update_view(self, state: str):
+        """Refreshes the HUD colors, status banner, and buzzer indicator for the current state."""
         if not self.enabled:
             return
         try:
@@ -275,6 +340,7 @@ class DrivePrintLiveEngine:
         before triggering the alarm
     """
     def __init__(self, bundle, use_gui=True, custom_threshold=None):
+        """Initializes the MLP classifier, StandardScaler, sliding buffers, and optional HUD."""
         self.nn_model = bundle["nn_model"]
         self.active_model = self.nn_model
         self.scaler = bundle["scaler"]
@@ -282,7 +348,13 @@ class DrivePrintLiveEngine:
 
         # Load calibrated threshold from training bundle unless overridden via CLI
         default_th = float(bundle.get("threshold_nn", 0.50))
-        self.threshold = float(custom_threshold) if custom_threshold is not None else default_th
+        if custom_threshold is not None:
+            th_val = float(custom_threshold)
+            if not (0.0 < th_val < 1.0):
+                raise ValueError(f"Custom threshold must lie strictly inside (0, 1); got {custom_threshold}.")
+            self.threshold = th_val
+        else:
+            self.threshold = default_th
 
         self.buffer = deque(maxlen=WINDOW_SIZE)
         self.prob_history = deque(maxlen=4)
@@ -294,6 +366,11 @@ class DrivePrintLiveEngine:
         self.has_prev = False
 
         self.hud = LiveHUDWindow(auth_driver_name=self.auth_driver, threshold=self.threshold) if use_gui else None
+
+    def close(self):
+        """Releases any open GUI overlay resources owned by this engine."""
+        if self.hud is not None:
+            self.hud.close()
 
     def push_sample(
         self,
@@ -308,14 +385,34 @@ class DrivePrintLiveEngine:
         circular buffer, and runs Neural Network inference every STRIDE_SIZE (10) samples.
         Matches firmware/include/DrivePrintTinyML.h 1-to-1 (zero speed or GPS sensors).
         """
-        if not self.has_prev:
-            d_throttle = 0.0 if d_th is None else float(d_th)
-            d_steering = 0.0 if d_st is None else float(d_st)
-            self.has_prev = True
-        else:
-            d_throttle = (throttle - self.prev_th) / DT if d_th is None else float(d_th)
-            d_steering = (steering - self.prev_st) / DT if d_st is None else float(d_st)
+        # Reject non-finite telemetry without mutating state (matches DrivePrintTinyML.h)
+        try:
+            throttle = float(throttle)
+            brake = float(brake)
+            steering = float(steering)
+            d_th_val = None if d_th is None else float(d_th)
+            d_st_val = None if d_st is None else float(d_st)
+        except (TypeError, ValueError):
+            return None
 
+        if not (np.isfinite(throttle) and np.isfinite(brake) and np.isfinite(steering)):
+            return None
+        if (d_th_val is not None and not np.isfinite(d_th_val)) or (
+            d_st_val is not None and not np.isfinite(d_st_val)
+        ):
+            return None
+
+        if not self.has_prev:
+            d_throttle = 0.0 if d_th_val is None else d_th_val
+            d_steering = 0.0 if d_st_val is None else d_st_val
+        else:
+            d_throttle = (throttle - self.prev_th) / DT if d_th_val is None else d_th_val
+            d_steering = (steering - self.prev_st) / DT if d_st_val is None else d_st_val
+
+        if not (np.isfinite(d_throttle) and np.isfinite(d_steering)):
+            return None
+
+        self.has_prev = True
         self.prev_th = throttle
         self.prev_st = steering
 
@@ -386,18 +483,40 @@ class DrivePrintLiveEngine:
 
             return state, smooth_prob, self.unauth_counter
 
+        if self.hud:
+            self.hud.pump_events()
         return None
 
+    def reset_idle(self):
+        """Clears sliding buffers, derivative history, and alarm streaks on UDP stream loss."""
+        self.buffer.clear()
+        self.prob_history.clear()
+        self.samples_since_eval = 0
+        self.unauth_counter = 0
+        self.prev_th = 0.0
+        self.prev_st = 0.0
+        self.has_prev = False
+        if self.hud:
+            self.hud.update_view("IDLE")
+
     def print_terminal_status(self, state: str):
+        """Prints a single color-coded authorization and buzzer status line to stdout."""
         if state == "IDLE":
             color = Fore.CYAN + Style.BRIGHT
-            print(f"{color} ⏸ IDLE          |  🔇 BUZZER: OFF {Style.RESET_ALL}")
+            msg = f"{color} ⏸ IDLE          |  🔇 BUZZER: OFF {Style.RESET_ALL}"
+            ascii_msg = f"{color} [IDLE]          |  BUZZER: OFF {Style.RESET_ALL}"
         elif state == "ALARM":
             color = Back.RED + Fore.WHITE + Style.BRIGHT
-            print(f"{color} 🚨 UNAUTHORIZED  |  🔊 BUZZER: ON (BUZZING) 🚨 {Style.RESET_ALL}")
+            msg = f"{color} 🚨 UNAUTHORIZED  |  🔊 BUZZER: ON (BUZZING) 🚨 {Style.RESET_ALL}"
+            ascii_msg = f"{color} [!] UNAUTHORIZED |  BUZZER: ON (BUZZING) [!] {Style.RESET_ALL}"
         else:
             color = Fore.GREEN + Style.BRIGHT
-            print(f"{color} 🟢 AUTHORIZED    |  🔇 BUZZER: OFF {Style.RESET_ALL}")
+            msg = f"{color} 🟢 AUTHORIZED    |  🔇 BUZZER: OFF {Style.RESET_ALL}"
+            ascii_msg = f"{color} [OK] AUTHORIZED  |  BUZZER: OFF {Style.RESET_ALL}"
+        try:
+            print(msg)
+        except UnicodeEncodeError:
+            print(ascii_msg)
 
 
 def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
@@ -406,6 +525,9 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
     drains queued OS datagrams to eliminate latency, and feeds phase-locked 20 Hz
     samples into DrivePrintLiveEngine.
     """
+    if not (1 <= int(port) <= 65535):
+        raise ValueError(f"UDP port must be between 1 and 65535; got {port}.")
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.bind((ip, port))
@@ -415,6 +537,9 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
             f"Could not bind UDP socket on {ip}:{port} ({exc}). "
             "Ensure no other logger or guard instance is bound to this port."
         ) from exc
+    except Exception:
+        sock.close()
+        raise
     sock.settimeout(0.5)
 
     print("=" * 92)
@@ -422,30 +547,86 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
     print(f"=== Make sure Forza 'Data Out' is ON -> IP: {ip}, Port: {port:<18} ===")
     print("=" * 92)
 
+    udp_idle_timeout_sec = 1.5
+    hud_pump_interval_sec = 0.05
+
     next_sample_time = time.perf_counter()
+    last_valid_pkt_time = next_sample_time
+    last_hud_pump_time = next_sample_time
     connected_announced = False
+    silent_timeouts = 0
+    paused_idle = False
+
+    def _handle_idle_or_pump(now_ts: float, idle_elapsed: bool, force_pump: bool = False):
+        nonlocal paused_idle, last_hud_pump_time
+        if idle_elapsed:
+            if not paused_idle:
+                engine.reset_idle()
+                engine.print_terminal_status("IDLE")
+                paused_idle = True
+                last_hud_pump_time = now_ts
+            elif engine.hud and (force_pump or (now_ts - last_hud_pump_time) >= hud_pump_interval_sec):
+                engine.hud.pump_events()
+                last_hud_pump_time = now_ts
+        elif engine.hud and (force_pump or (now_ts - last_hud_pump_time) >= hud_pump_interval_sec):
+            engine.hud.pump_events()
+            last_hud_pump_time = now_ts
+
     try:
         while True:
             try:
-                data, _ = sock.recvfrom(1024)
+                data, _ = sock.recvfrom(4096)
             except socket.timeout:
-                if engine.hud:
-                    engine.hud.update_view("IDLE")
+                now = time.perf_counter()
+                silent_timeouts += 1
+                # After 1.5 s (3 x 0.5 s) without valid packets, clear stale guard buffers cleanly
+                _handle_idle_or_pump(
+                    now,
+                    idle_elapsed=(silent_timeouts >= 3 or (now - last_valid_pkt_time) >= udp_idle_timeout_sec),
+                    force_pump=True,
+                )
                 continue
-            except (ConnectionResetError, OSError):
-                # Ignore transient Windows Winsock UDP reset notifications (WSAECONNRESET)
+            except OSError as exc:
+                if _is_transient_udp_error(exc):
+                    now = time.perf_counter()
+                    _handle_idle_or_pump(
+                        now,
+                        idle_elapsed=((now - last_valid_pkt_time) >= udp_idle_timeout_sec),
+                    )
+                    continue
+                raise
+
+            now = time.perf_counter()
+            if len(data) not in VALID_FORZA_SIZES:
+                _handle_idle_or_pump(
+                    now,
+                    idle_elapsed=((now - last_valid_pkt_time) >= udp_idle_timeout_sec),
+                )
                 continue
 
-            # Drain socket buffer so inference always reflects the latest driving frame
+            # Clear derivative history after a transient 0.5-1.49 s gap to prevent fake derivative spikes
+            if silent_timeouts > 0 or (now - last_valid_pkt_time) >= 0.5:
+                engine.has_prev = False
+            silent_timeouts = 0
+            last_valid_pkt_time = now
+
+            # Drain socket buffer, retaining only the freshest valid Forza telemetry frame
             latest_data = data
             sock.setblocking(False)
-            while True:
-                try:
-                    pkt, _ = sock.recvfrom(1024)
-                    latest_data = pkt
-                except (BlockingIOError, ConnectionResetError, OSError):
-                    break
-            sock.settimeout(0.5)
+            try:
+                while True:
+                    try:
+                        pkt, _ = sock.recvfrom(4096)
+                        if len(pkt) in VALID_FORZA_SIZES:
+                            latest_data = pkt
+                    except BlockingIOError:
+                        break
+                    except OSError as exc:
+                        if _is_transient_udp_error(exc):
+                            break
+                        raise
+            finally:
+                sock.settimeout(0.5)
 
             if not connected_announced:
                 connected_announced = True
@@ -458,12 +639,23 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
             if now < next_sample_time:
                 continue
 
-            # Maintain drift-free 20 Hz sampling cadence
+            # Maintain drift-free 20 Hz sampling cadence without back-to-back double-ticks
             next_sample_time += DT
-            if now - next_sample_time > DT:
-                next_sample_time = now
+            if next_sample_time <= now:
+                next_sample_time = now + DT
 
-            _, th, br, st = parse_forza_udp_packet(latest_data)
+            is_race_on, th, br, st = parse_forza_udp_packet(latest_data)
+            if not is_race_on:
+                # Reset cleanly on game pause instead of feeding zero controls and fake derivative cliffs
+                if not paused_idle:
+                    engine.reset_idle()
+                    engine.print_terminal_status("IDLE")
+                    paused_idle = True
+                elif engine.hud:
+                    engine.hud.pump_events()
+                continue
+
+            paused_idle = False
             engine.push_sample(th, br, st)
 
     except KeyboardInterrupt:
@@ -479,19 +671,40 @@ def _prepare_demo_dataframe(csv_path: str) -> pd.DataFrame:
     """
     df = pd.read_csv(csv_path)
     df.columns = [c.strip() for c in df.columns]
-    for col in ("throttle", "brake", "steering"):
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df.dropna(subset=["throttle", "brake", "steering"]).reset_index(drop=True)
+    req_cols = ["throttle", "brake", "steering"]
+    missing_cols = [c for c in req_cols if c not in df.columns]
+    if missing_cols:
+        raise ValueError(f"Demo CSV '{csv_path}' is missing required columns: {missing_cols}")
+
+    for col in req_cols:
+        df[col] = pd.to_numeric(df[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    if "timestamp_s" in df.columns:
+        df["timestamp_s"] = pd.to_numeric(df["timestamp_s"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        df = (
+            df.dropna(subset=req_cols + ["timestamp_s"])
+            .sort_values("timestamp_s", kind="mergesort")
+            .reset_index(drop=True)
+        )
+    else:
+        df = df.dropna(subset=req_cols).reset_index(drop=True)
 
     if "d_throttle" not in df.columns:
         df["d_throttle"] = (df["throttle"].diff() * SAMPLING_RATE_HZ).fillna(0.0)
     else:
-        df["d_throttle"] = pd.to_numeric(df["d_throttle"], errors="coerce").fillna(0.0)
+        df["d_throttle"] = (
+            pd.to_numeric(df["d_throttle"], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0.0)
+        )
 
     if "d_steering" not in df.columns:
         df["d_steering"] = (df["steering"].diff() * SAMPLING_RATE_HZ).fillna(0.0)
     else:
-        df["d_steering"] = pd.to_numeric(df["d_steering"], errors="coerce").fillna(0.0)
+        df["d_steering"] = (
+            pd.to_numeric(df["d_steering"], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0.0)
+        )
 
     return df
 
@@ -501,6 +714,9 @@ def _select_first_active_slice(df: pd.DataFrame, n_samples: int) -> pd.DataFrame
     Selects the first contiguous active driving segment of length `n_samples`
     using control-only idle filtering (strictly model-free, zero cherry-picking).
     """
+    if n_samples <= 0:
+        raise ValueError(f"n_samples must be a positive integer; got {n_samples}.")
+
     total_rows = len(df)
     if total_rows <= n_samples or total_rows < WINDOW_SIZE:
         return df.iloc[: min(total_rows, n_samples)]
@@ -525,6 +741,18 @@ def _select_first_active_slice(df: pd.DataFrame, n_samples: int) -> pd.DataFrame
     return df.iloc[:n_samples]
 
 
+def _load_first_valid_demo_df(candidates):
+    """Returns the first readable candidate DataFrame with at least `WINDOW_SIZE` rows."""
+    for candidate_path in candidates:
+        try:
+            df = _prepare_demo_dataframe(candidate_path)
+            if len(df) >= WINDOW_SIZE:
+                return df
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, ValueError, OSError):
+            continue
+    return None
+
+
 def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=15.0, duration_unauth_sec=15.0, speed_multiplier=1.0):
     """
     Runs an unbiased, real-time 20 Hz driver-handover demonstration on unseen Track U:
@@ -532,37 +760,60 @@ def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=15.0, dura
       - Stage 2: Seamlessly transitions into an Unauthorized Track U segment without resetting
                  internal smoothing state, matching real-world mid-drive takeover dynamics.
     """
+    if not np.isfinite(duration_auth_sec) or float(duration_auth_sec) < WINDOW_SECONDS:
+        raise ValueError(
+            f"duration_auth_sec must be finite and >= {WINDOW_SECONDS} s; got {duration_auth_sec}."
+        )
+    if not np.isfinite(duration_unauth_sec) or float(duration_unauth_sec) < WINDOW_SECONDS:
+        raise ValueError(
+            f"duration_unauth_sec must be finite and >= {WINDOW_SECONDS} s; got {duration_unauth_sec}."
+        )
+    if not np.isfinite(speed_multiplier) or float(speed_multiplier) <= 0.0:
+        raise ValueError(f"Playback speed multiplier must be a finite positive number; got {speed_multiplier}.")
+
     script_dir = os.path.dirname(os.path.abspath(__file__))
     data_dir = os.path.join(script_dir, "Data")
+    escaped_data_dir = glob.escape(data_dir)
 
     # Dynamically discover Track U recordings without hardcoding participant identifiers
-    auth_files = sorted(glob.glob(os.path.join(data_dir, "eval Data", "Authorized_U_data", "*.csv")))
-    unauth_files = sorted(
-        glob.glob(os.path.join(data_dir, "eval Data", "Closed Set", "*.csv"))
-        + glob.glob(os.path.join(data_dir, "eval Data", "Open Set", "*.csv"))
+    auth_candidates = sorted(glob.glob(os.path.join(escaped_data_dir, "eval Data", "Authorized_U_data", "*.csv")))
+    unauth_candidates = sorted(
+        glob.glob(os.path.join(escaped_data_dir, "eval Data", "Closed Set", "*.csv"))
+        + glob.glob(os.path.join(escaped_data_dir, "eval Data", "Open Set", "*.csv"))
     )
-    auth_file = auth_files[0] if auth_files else None
-    unauth_file = unauth_files[0] if unauth_files else None
+    df_auth = _load_first_valid_demo_df(auth_candidates)
+    df_unauth = _load_first_valid_demo_df(unauth_candidates)
 
-    if not auth_file or not unauth_file:
-        all_u = sorted(glob.glob(os.path.join(data_dir, "**", "*TrackU*.csv"), recursive=True))
+    if df_auth is None or df_unauth is None:
+        all_u = sorted(glob.glob(os.path.join(escaped_data_dir, "**", "*TrackU*.csv"), recursive=True))
         for candidate_path in all_u:
+            if df_auth is not None and df_unauth is not None:
+                break
             try:
                 preview_df = pd.read_csv(candidate_path, nrows=5)
-                if int(preview_df["is_authorized"].iloc[0]) == 1 and not auth_file:
-                    auth_file = candidate_path
-                elif int(preview_df["is_authorized"].iloc[0]) == 0 and not unauth_file:
-                    unauth_file = candidate_path
-            except Exception:
-                pass
+                preview_df.columns = [c.strip() for c in preview_df.columns]
+                if "is_authorized" not in preview_df.columns or preview_df.empty:
+                    continue
+                auth_vals = pd.to_numeric(preview_df["is_authorized"], errors="coerce").dropna()
+                if auth_vals.empty:
+                    continue
+                is_auth_val = int(auth_vals.iloc[0])
+                if is_auth_val == 1 and df_auth is None:
+                    cand_df = _prepare_demo_dataframe(candidate_path)
+                    if len(cand_df) >= WINDOW_SIZE:
+                        df_auth = cand_df
+                elif is_auth_val == 0 and df_unauth is None:
+                    cand_df = _prepare_demo_dataframe(candidate_path)
+                    if len(cand_df) >= WINDOW_SIZE:
+                        df_unauth = cand_df
+            except (pd.errors.EmptyDataError, pd.errors.ParserError, ValueError, OSError):
+                continue
 
-    if not auth_file or not unauth_file:
+    if df_auth is None or df_unauth is None:
         raise FileNotFoundError(
-            f"Handover demo requires both an Authorized and an Unauthorized Track U CSV in '{data_dir}'."
+            f"Handover demo requires both an Authorized and an Unauthorized Track U CSV "
+            f"with at least {WINDOW_SIZE} valid rows in '{data_dir}'."
         )
-
-    df_auth = _prepare_demo_dataframe(auth_file)
-    df_unauth = _prepare_demo_dataframe(unauth_file)
 
     n_auth = int(duration_auth_sec * SAMPLING_RATE_HZ)
     n_unauth = int(duration_unauth_sec * SAMPLING_RATE_HZ)
@@ -575,7 +826,7 @@ def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=15.0, dura
     print(f"=== Phase 2 ({duration_unauth_sec:.0f}s): Unauthorized Driver -> Unbiased Mid-Drive Takeover Test   ===")
     print("=" * 92)
 
-    sleep_dt = DT / max(speed_multiplier, 0.1)
+    sleep_dt = DT / max(float(speed_multiplier), 0.1)
 
     try:
         print(f"\n{Fore.CYAN}{Style.BRIGHT}>>> [STAGE 1] Authorized driver is driving on Track U...{Style.RESET_ALL}")
@@ -614,6 +865,7 @@ def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=15.0, dura
 
 
 def main():
+    """Parses CLI options, loads the trained model bundle, and launches Forza UDP or Demo mode."""
     parser = argparse.ArgumentParser(
         description="DrivePrint Real-Time Biometric Driver Authentication (Forza UDP & Live Handover Demo)"
     )
@@ -635,21 +887,35 @@ def main():
     )
     args = parser.parse_args()
 
-    bundle = load_or_train_model()
-    engine = DrivePrintLiveEngine(bundle, use_gui=not args.no_gui, custom_threshold=args.threshold)
-
     mode = args.mode
     if mode is None:
         print("\nSelect Live Operation Mode:")
         print("  [1] Live Forza Horizon / Motorsport UDP Stream (Port 5000)")
         print("  [2] Live Handover Demo (Unseen Track U with Real-Time Alarm & HUD)")
-        choice = input("Enter choice (1 or 2, default=2): ").strip()
+        try:
+            choice = input("Enter choice (1 or 2, default=2): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[*] Cancelled by user.")
+            return
         mode = "forza" if choice == "1" else "demo"
 
+    # Validate mode-specific arguments before instantiating the GUI HUD window
     if mode == "forza":
-        run_live_forza_udp(engine, args.ip, args.port)
+        if not (1 <= int(args.port) <= 65535):
+            raise ValueError(f"UDP port must be between 1 and 65535; got {args.port}.")
     else:
-        run_handover_demo(engine, duration_auth_sec=15.0, duration_unauth_sec=15.0, speed_multiplier=args.speed)
+        if not np.isfinite(args.speed) or float(args.speed) <= 0.0:
+            raise ValueError(f"Playback speed multiplier must be a finite positive number; got {args.speed}.")
+
+    bundle = load_or_train_model()
+    engine = DrivePrintLiveEngine(bundle, use_gui=not args.no_gui, custom_threshold=args.threshold)
+    try:
+        if mode == "forza":
+            run_live_forza_udp(engine, args.ip, args.port)
+        else:
+            run_handover_demo(engine, duration_auth_sec=15.0, duration_unauth_sec=15.0, speed_multiplier=args.speed)
+    finally:
+        engine.close()
 
 
 if __name__ == "__main__":

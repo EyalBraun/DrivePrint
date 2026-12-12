@@ -25,12 +25,14 @@ static_assert(DrivePrintWeights::INPUT_DIM == 16,
 static_assert(GUARD_ALARM_CONSECUTIVE_WINDOWS >= 1U,
               "GUARD_ALARM_CONSECUTIVE_WINDOWS must be at least 1.");
 
+/** @brief Finite-state output of the on-device biometric authentication guard. */
 enum class GuardState : uint8_t {
     IDLE = 0,
     AUTHORIZED = 1,
     ALARM = 2
 };
 
+/** @brief Per-tick result returned by `DrivePrintBiometricGuard::pushSample()`. */
 struct GuardEvaluationResult {
     bool evaluated;
     GuardState state;
@@ -39,6 +41,10 @@ struct GuardEvaluationResult {
     uint32_t unauthStreak;
 };
 
+/**
+ * @brief Stateful zero-allocation TinyML biometric authentication engine running
+ *        at 20 Hz on the ESP32-WROVER microcontroller.
+ */
 class DrivePrintBiometricGuard {
 public:
     static constexpr int kWindowSize = 40;   // 2.0 seconds @ 20 Hz
@@ -51,7 +57,9 @@ public:
      *        or the calibrated threshold exported in `DrivePrintModelWeights.h`.
      */
     void begin(float customThreshold = -1.0f) {
-        threshold_ = (customThreshold > 0.0f) ? customThreshold : DrivePrintWeights::CALIBRATED_THRESHOLD;
+        threshold_ = (customThreshold > 0.0f && customThreshold < 1.0f)
+            ? customThreshold
+            : DrivePrintWeights::CALIBRATED_THRESHOLD;
         reset();
     }
 
@@ -70,7 +78,10 @@ public:
         currentState_ = GuardState::IDLE;
     }
 
+    /** @brief Returns the active decision threshold tau used for authorization. */
     float threshold() const { return threshold_; }
+
+    /** @brief Returns the current finite state (IDLE, AUTHORIZED, or ALARM). */
     GuardState state() const { return currentState_; }
 
     /**
@@ -79,6 +90,12 @@ public:
      */
     GuardEvaluationResult pushSample(float throttle, float brake, float steering,
                                      float dThrottle, float dSteering) {
+        // Reject non-finite telemetry to prevent NaN corruption and std::sort UB
+        if (!isfinite(throttle) || !isfinite(brake) || !isfinite(steering) ||
+            !isfinite(dThrottle) || !isfinite(dSteering)) {
+            return {false, currentState_, lastRawProb_, lastSmoothProb_, unauthStreak_};
+        }
+
         // Insert newest sample into the 40-slot circular buffer
         ring_[head_][0] = throttle;
         ring_[head_][1] = brake;
@@ -191,13 +208,17 @@ private:
     int probHead_ = 0;
     int probCount_ = 0;
 
-    float threshold_ = 0.50f;
+    float threshold_ = DrivePrintWeights::CALIBRATED_THRESHOLD;
     float lastRawProb_ = 0.5f;
     float lastSmoothProb_ = 0.5f;
     uint32_t unauthStreak_ = 0;
     GuardState currentState_ = GuardState::IDLE;
 
+    /**
+     * @brief Computes the arithmetic mean over `n` float32 samples.
+     */
     static float computeMean(const float* arr, int n) {
+        if (n <= 0) return 0.0f;
         float sum = 0.0f;
         for (int i = 0; i < n; i++) sum += arr[i];
         return sum / static_cast<float>(n);
@@ -207,6 +228,7 @@ private:
      * @brief Computes population standard deviation (ddof=0) matching `numpy.std()`.
      */
     static float computePopStd(const float* arr, int n, float meanVal) {
+        if (n <= 0) return 0.0f;
         float sq = 0.0f;
         for (int i = 0; i < n; i++) {
             const float diff = arr[i] - meanVal;

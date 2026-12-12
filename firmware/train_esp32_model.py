@@ -27,6 +27,8 @@ import argparse
 import joblib
 import numpy as np
 import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 from sklearn.neural_network import MLPClassifier
@@ -94,7 +96,10 @@ def load_csv_folder(folder_path, tag, allow_empty=False):
         raise FileNotFoundError(f"Missing directory: '{folder_path}'")
 
     # Case-insensitive deduplication prevents double-loading on Windows filesystems
-    file_map = {os.path.normcase(os.path.abspath(f)): f for f in glob.glob(os.path.join(folder_path, "*.csv"))}
+    file_map = {
+        os.path.normcase(os.path.abspath(f)): f
+        for f in glob.glob(os.path.join(glob.escape(folder_path), "*.csv"))
+    }
     csv_files = sorted(file_map.values())
     if not csv_files:
         if allow_empty:
@@ -105,16 +110,20 @@ def load_csv_folder(folder_path, tag, allow_empty=False):
     req = ["throttle", "brake", "steering", "is_authorized"]
     for idx, fpath in enumerate(csv_files):
         fname = os.path.basename(fpath)
-        df = pd.read_csv(fpath)
-        df.columns = [c.strip() for c in df.columns]
+        try:
+            df = pd.read_csv(fpath)
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeError, OSError):
+            continue
+        df.columns = [str(c).strip() for c in df.columns]
+        df = df.loc[:, ~df.columns.duplicated()].copy()
         if any(c not in df.columns for c in req):
             continue
 
         for c in req:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
+            df[c] = pd.to_numeric(df[c], errors="coerce").replace([np.inf, -np.inf], np.nan)
 
         if "timestamp_s" in df.columns:
-            df["timestamp_s"] = pd.to_numeric(df["timestamp_s"], errors="coerce")
+            df["timestamp_s"] = pd.to_numeric(df["timestamp_s"], errors="coerce").replace([np.inf, -np.inf], np.nan)
             df = (
                 df.dropna(subset=req + ["timestamp_s"])
                 .sort_values("timestamp_s", kind="mergesort")
@@ -123,22 +132,31 @@ def load_csv_folder(folder_path, tag, allow_empty=False):
         else:
             df = df.dropna(subset=req).reset_index(drop=True)
 
+        # Restrict ground-truth authorization labels strictly to binary {0, 1}
+        df = df[df["is_authorized"].isin([0, 1])].reset_index(drop=True)
+
         if len(df) < WINDOW_SIZE:
             continue
 
         # Preserve logged first-order derivatives or derive 20 Hz backward differences
         df["d_throttle"] = (
-            pd.to_numeric(df["d_throttle"], errors="coerce").fillna(0.0)
+            pd.to_numeric(df["d_throttle"], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0.0)
             if "d_throttle" in df.columns
             else (df["throttle"].diff() * SAMPLING_RATE_HZ).fillna(0.0)
         )
         df["d_steering"] = (
-            pd.to_numeric(df["d_steering"], errors="coerce").fillna(0.0)
+            pd.to_numeric(df["d_steering"], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0.0)
             if "d_steering" in df.columns
             else (df["steering"].diff() * SAMPLING_RATE_HZ).fillna(0.0)
         )
         if "driver_name" not in df.columns:
             df["driver_name"] = "Unknown"
+        else:
+            df["driver_name"] = df["driver_name"].fillna("Unknown").astype(str).str.strip().replace("", "Unknown")
         if "run_number" not in df.columns:
             df["run_number"] = idx + 1
         df["_file_id"] = f"{tag}::{fname}"
@@ -216,14 +234,24 @@ def extract_windows(df, return_strides=False, filter_idle=True):
     optionally removing stationary idle windows and returning exact chronological stride indices.
     """
     feats, labels, groups, strides = [], [], [], []
-    g_cols = ["_file_id"] if "_file_id" in df.columns else ["driver_name", "track"]
+    if "_file_id" in df.columns:
+        g_cols = ["_file_id"]
+    else:
+        g_cols = [c for c in ("driver_name", "track") if c in df.columns]
 
-    for keys, grp in df.groupby(g_cols, sort=False):
+    grouped = df.groupby(g_cols, sort=False, dropna=False) if g_cols else ([("default", df)] if len(df) > 0 else [])
+
+    for keys, grp in grouped:
+        if grp.empty:
+            continue
         if "timestamp_s" in grp.columns:
             grp = grp.sort_values("timestamp_s", kind="mergesort")
         vals = grp[["throttle", "brake", "steering", "d_throttle", "d_steering"]].values
         lbl = int(grp["is_authorized"].iloc[0])
-        gid = keys[0] if isinstance(keys, tuple) else str(keys)
+        if isinstance(keys, tuple):
+            gid = str(keys[0]) if len(keys) == 1 else "::".join(map(str, keys))
+        else:
+            gid = str(keys)
 
         for s in range(0, len(vals) - WINDOW_SIZE + 1, STRIDE_SIZE):
             w = vals[s : s + WINDOW_SIZE]
@@ -234,7 +262,7 @@ def extract_windows(df, return_strides=False, filter_idle=True):
             groups.append(gid)
             strides.append(s // STRIDE_SIZE)
 
-    X = np.array(feats, dtype=np.float32)
+    X = np.array(feats, dtype=np.float32) if feats else np.empty((0, 16), dtype=np.float32)
     y = np.array(labels, dtype=np.int32)
     if return_strides:
         return X, y, groups, np.array(strides, dtype=np.int32)
@@ -259,22 +287,44 @@ def compute_metrics(y_true, y_pred):
 
 def compute_eer(y_true, probs):
     """
-    Computes Equal Error Rate (EER, where FAR == FRR) via linear interpolation across [0, 1].
+    Computes Equal Error Rate (EER, where FAR == FRR) directly from the exact
+    ROC curve by linearly interpolating the `FPR - FNR == 0` crossing.
     """
-    ths = np.linspace(0.0, 1.0, 1001)
-    pos, neg = (y_true == 1), (y_true == 0)
-    np_, nn_ = np.sum(pos), np.sum(neg)
-    fars = np.array([(np.sum((probs >= t) & neg) / nn_) * 100.0 if nn_ > 0 else 0.0 for t in ths])
-    frrs = np.array([(np.sum((probs < t) & pos) / np_) * 100.0 if np_ > 0 else 0.0 for t in ths])
-    diff = fars - frrs
-    sc = np.where(np.diff(np.sign(diff)) != 0)[0]
-    if len(sc) > 0:
-        i = int(sc[0])
-        d0, d1 = diff[i], diff[i + 1]
-        w = abs(d0) / (abs(d0) + abs(d1)) if (abs(d0) + abs(d1)) > 0 else 0.5
-        return float(fars[i] + w * (fars[i + 1] - fars[i])), float(ths[i] + w * (ths[i + 1] - ths[i]))
+    y_arr = np.asarray(y_true)
+    p_arr = np.asarray(probs, dtype=np.float64)
+    if len(y_arr) == 0 or len(np.unique(y_arr)) < 2:
+        return 0.0, 0.5
+
+    fpr, tpr, thresholds = roc_curve(y_arr, p_arr)
+    fnr = 1.0 - tpr
+    diff = fpr - fnr
+
+    zero_idx = np.where(diff == 0.0)[0]
+    if len(zero_idx) > 0:
+        i = int(zero_idx[0])
+        th = float(thresholds[i]) if np.isfinite(thresholds[i]) else float(np.max(p_arr))
+        return float(fpr[i] * 100.0), th
+
+    cross = np.where((diff[:-1] < 0.0) & (diff[1:] > 0.0))[0]
+    if len(cross) > 0:
+        i = int(cross[0])
+        d0, d1 = float(diff[i]), float(diff[i + 1])
+        w = abs(d0) / (abs(d0) + abs(d1)) if (abs(d0) + abs(d1)) > 0.0 else 0.5
+        eer = float(fpr[i] + w * (fpr[i + 1] - fpr[i]))
+        t0, t1 = float(thresholds[i]), float(thresholds[i + 1])
+        if np.isfinite(t0) and np.isfinite(t1):
+            th = t0 + w * (t1 - t0)
+        elif np.isfinite(t1):
+            th = t1
+        elif np.isfinite(t0):
+            th = t0
+        else:
+            th = float(np.max(p_arr))
+        return eer * 100.0, float(th)
+
     i = int(np.argmin(np.abs(diff)))
-    return float(0.5 * (fars[i] + frrs[i])), float(ths[i])
+    th = float(thresholds[i]) if np.isfinite(thresholds[i]) else float(np.max(p_arr))
+    return float(0.5 * (fpr[i] + fnr[i]) * 100.0), th
 
 
 def calibrate_threshold(y_true, probs, max_far=5.0):
@@ -326,7 +376,7 @@ def compute_oof_probs(X_tr, y_tr, g_tr, s_tr, n_splits=5):
         fold_ids[idxs] = (np.arange(n) * n_splits) // max(n, 1)
 
     purge = (WINDOW_SIZE // STRIDE_SIZE) - 1  # 3 overlapping stride steps (1.5 s)
-    p_oof = np.zeros(len(y_tr), dtype=np.float64)
+    p_oof = np.full(len(y_tr), 0.5, dtype=np.float64)
 
     for fold_k in range(n_splits):
         val_i = np.where(fold_ids == fold_k)[0]
@@ -343,7 +393,10 @@ def compute_oof_probs(X_tr, y_tr, g_tr, s_tr, n_splits=5):
                 & (s_tr[tr_i] >= int(vs.min()) - purge)
                 & (s_tr[tr_i] <= int(vs.max()) + purge)
             )
-        clean_tr = tr_i[keep] if (np.any(keep) and len(np.unique(y_tr[tr_i[keep]])) >= 2) else tr_i
+        clean_tr = tr_i[keep]
+        if len(clean_tr) == 0 or len(np.unique(y_tr[clean_tr])) < 2:
+            p_oof[val_i] = 0.5
+            continue
 
         # Fit StandardScaler and MLP strictly on the purged training partition
         sc = StandardScaler()
@@ -514,9 +567,12 @@ def run_ablation_study(
     m_tr, m_te = [], []
     for _, sub in cl_m.groupby("g", sort=False):
         idx = sub["i"].values
+        if len(idx) <= 2 * purge + 1:
+            m_te.extend(idx)
+            continue
         mid = len(idx) // 2
-        m_tr.extend(idx[: max(1, mid - purge)])
-        m_te.extend(idx[min(len(idx) - 1, mid + purge) :])
+        m_tr.extend(idx[: mid - purge])
+        m_te.extend(idx[mid + purge :])
     m_tr, m_te = np.array(m_tr, dtype=np.int32), np.array(m_te, dtype=np.int32)
 
     if has_open:
@@ -524,7 +580,10 @@ def run_ablation_study(
         o_te = []
         for _, sub in op_m.groupby("g", sort=False):
             idx = sub["i"].values
-            o_te.extend(idx[min(len(idx) - 1, len(idx) // 2 + purge) :])
+            if len(idx) <= 2 * purge + 1:
+                o_te.extend(idx)
+                continue
+            o_te.extend(idx[len(idx) // 2 + purge :])
         o_te = np.array(o_te, dtype=np.int32)
         X_op_a2, y_op_a2, g_op_a2 = X_op[o_te], y_op[o_te], [g_op[i] for i in o_te]
     else:
@@ -573,7 +632,7 @@ def run_ablation_study(
     cl_vals = [r[1]["bal"] for r in rows][::-1]
     y_pos = np.arange(len(labels))
 
-    if has_open:
+    if has_open and all(r[2] is not None for r in rows):
         op_vals = [r[2]["bal"] for r in rows][::-1]
         h = 0.34
         b1 = ax.barh(y_pos + h / 2, cl_vals, h, color="#0f172a", label="Closed-Set")
@@ -600,6 +659,20 @@ def run_ablation_study(
     plt.savefig(path, dpi=300, facecolor="white")
     plt.close(fig)
     return path
+
+
+def _console_safe_text(text):
+    """
+    Returns text safe for the active stdout encoding (falling back from Greek
+    delta to ASCII 'd' if stdout cannot be reconfigured to UTF-8).
+    """
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(enc)
+        return text
+    except (UnicodeEncodeError, LookupError):
+        safe = text.replace("\u0394", "d")
+        return safe.encode(enc, errors="replace").decode(enc, errors="replace")
 
 
 def run_feature_importance(nn_model, scaler, closed_df, open_df, out_dir):
@@ -632,7 +705,7 @@ def run_feature_importance(nn_model, scaler, closed_df, open_df, out_dir):
     for rk, idx in enumerate(order, 1):
         fn, fc = FEATURE_SPECS[idx]
         cat_sum[fc] = cat_sum.get(fc, 0.0) + float(shares[idx])
-        print(f"{rk:<5d} | {fn:<26} | {fc:<30} | {shares[idx]:>6.1f}%")
+        print(f"{rk:<5d} | {_console_safe_text(fn):<26} | {_console_safe_text(fc):<30} | {shares[idx]:>6.1f}%")
     print("-" * 84)
     print("Category Totals: " + " | ".join(f"{k}: {v:.1f}%" for k, v in sorted(cat_sum.items(), key=lambda kv: -kv[1])))
 
@@ -691,15 +764,23 @@ def _collect_blind_active_slices(df_sub, n_samples):
             else:
                 pos += STRIDE_SIZE
 
-    if not slices and len(df_sub) >= n_samples:
-        slices.append(df_sub.iloc[:n_samples][["throttle", "brake", "steering"]].values.copy())
+    if not slices:
+        # Fallback to the first single session with enough rows (never splicing across files)
+        for _, grp in df_sub.groupby(g_col, sort=False):
+            if "timestamp_s" in grp.columns:
+                grp = grp.sort_values("timestamp_s", kind="mergesort")
+            if len(grp) >= n_samples:
+                slices.append(grp.iloc[:n_samples][["throttle", "brake", "steering"]].values.copy())
+                break
     return slices
 
 
-def _stream_pt(controls_3ch, nn_model, scaler, th):
+def _stream_pt(controls_3ch, nn_model, scaler, th, seam_indices=()):
     """
     Simulates real-time 20 Hz ESP32-WROVER guard execution continuously across a raw
     3-channel [throttle, brake, steering] stream without resetting state at takeover.
+    Optional `seam_indices` zero the first-order control derivatives at synthetic
+    recording splice boundaries so unrelated segment jumps do not inject fake spikes.
     """
     dt = 1.0 / SAMPLING_RATE_HZ
     c1 = list(nn_model.classes_).index(1)
@@ -708,6 +789,10 @@ def _stream_pt(controls_3ch, nn_model, scaler, th):
     s5[:, :3] = controls_3ch
     s5[1:, 3] = (controls_3ch[1:, 0] - controls_3ch[:-1, 0]) / dt
     s5[1:, 4] = (controls_3ch[1:, 2] - controls_3ch[:-1, 2]) / dt
+    for seam in seam_indices:
+        if 0 <= seam < n:
+            s5[seam, 3] = 0.0
+            s5[seam, 4] = 0.0
 
     times, smooth_p, states = [], [], []
     hist, streak = [], 0
@@ -769,26 +854,39 @@ def save_minimal_handoff_pt(
     if not auth_slices or not imp_slices:
         return None, None
 
-    # Pair chronological active slices deterministically without cherry-picking
-    n_trials = min(len(auth_slices), len(imp_slices))
+    # Pair EVERY chronological impostor active slice with deterministic owner segments
+    # (cycling owner slices so no impostor cohort is ever truncated by filename order)
+    n_trials = len(imp_slices)
     trials = []
     for k in range(n_trials):
-        a1 = auth_slices[k][:n_auth]
+        a1 = auth_slices[k % len(auth_slices)][:n_auth]
         imp = imp_slices[k][:n_imp]
         a2 = auth_slices[(k + 1) % len(auth_slices)][:n_ret]
         stream = np.vstack([a1, imp, a2])
-        times, smooth_p, states = _stream_pt(stream, nn_model, scaler, th)
+        times, smooth_p, states = _stream_pt(
+            stream, nn_model, scaler, th, seam_indices=(len(a1), len(a1) + len(imp))
+        )
+        if len(times) == 0:
+            continue
 
         # Strict phase boundaries: Phase 1 is t <= t_takeover, Phase 2 is t_takeover < t <= t_return,
-        # and Phase 3 is t > t_return (preventing the last Authorized window at t_takeover from
-        # being counted as a 0.0 s impostor takeover detection).
+        # and Phase 3 is t > t_return. Gate takeover detection on `not al_at_takeover` (symmetric
+        # with `al_at_return` for recovery) so pre-existing Phase-1 false alarms are never counted
+        # as 0.5 s impostor detections.
         clean_p1 = not any(times[i] <= t_takeover and states[i] == "ALARM" for i in range(len(times)))
-        alarm_idx = [i for i in range(len(times)) if t_takeover < times[i] <= t_return and states[i] == "ALARM"]
+        pre_to_idx = [i for i in range(len(times)) if times[i] <= t_takeover]
+        al_at_takeover = bool(pre_to_idx and states[pre_to_idx[-1]] == "ALARM")
+        alarm_idx = (
+            [i for i in range(len(times)) if t_takeover < times[i] <= t_return and states[i] == "ALARM"]
+            if not al_at_takeover
+            else []
+        )
         t_alarm = float(times[alarm_idx[0]]) if alarm_idx else None
         latency = (t_alarm - t_takeover) if t_alarm is not None else None
 
-        # Detect when the alarm clears after the controller returns to the authorized owner
-        al_at_return = any(t_return - 1.5 <= times[i] <= t_return and states[i] == "ALARM" for i in range(len(times)))
+        # Detect alarm recovery only when the alarm was actively ringing at the exact handoff to owner
+        pre_ret_idx = [i for i in range(len(times)) if times[i] <= t_return]
+        al_at_return = bool(pre_ret_idx and states[pre_ret_idx[-1]] == "ALARM")
         clear_idx = [i for i in range(len(times)) if times[i] > t_return and states[i] == "AUTHORIZED"] if (t_alarm is not None and al_at_return) else []
         t_clear = float(times[clear_idx[0]]) if clear_idx else None
         clear_lat = (t_clear - t_return) if t_clear is not None else None
@@ -796,13 +894,18 @@ def save_minimal_handoff_pt(
         trials.append((
             latency, t_alarm, alarm_idx[0] if alarm_idx else None,
             clear_lat, t_clear, clear_idx[0] if clear_idx else None,
-            clean_p1, times, smooth_p, states,
+            clean_p1, al_at_takeover, times, smooth_p, states,
         ))
 
-    detected = [tr for tr in trials if tr[0] is not None]
+    if not trials:
+        return None, None
+
+    eligible = [tr for tr in trials if not tr[7]]
+    detected = [tr for tr in eligible if tr[0] is not None]
+    pre_alarmed = len(trials) - len(eligible)
     if detected:
         detected.sort(key=lambda tr: tr[0])
-        # All summary statistics are computed strictly across ALL blind trials (zero filtering)
+        # Summary statistics are computed across all eligible (non-pre-alarmed) blind trials
         med_lat = float(np.median([tr[0] for tr in detected]))
         with_return = [tr for tr in detected if tr[3] is not None and tr[6]]
         if not with_return:
@@ -818,13 +921,21 @@ def save_minimal_handoff_pt(
             "mean_s": float(np.mean(latencies)),
             "clear_median_s": float(np.median(clear_lats)) if clear_lats else None,
             "detected": len(detected),
-            "total": len(trials),
+            "total": len(eligible),
+            "pre_alarmed": pre_alarmed,
         }
     else:
-        median_trial = trials[0]
-        stats = {"median_s": None, "mean_s": None, "clear_median_s": None, "detected": 0, "total": len(trials)}
+        median_trial = eligible[0] if eligible else trials[0]
+        stats = {
+            "median_s": None,
+            "mean_s": None,
+            "clear_median_s": None,
+            "detected": 0,
+            "total": len(eligible),
+            "pre_alarmed": pre_alarmed,
+        }
 
-    latency, t_alarm, al_i, clear_lat, t_clear, cl_i, _, times, smooth_p, states = median_trial
+    latency, t_alarm, al_i, clear_lat, t_clear, cl_i, _, _, times, smooth_p, states = median_trial
     t_start, t_end = float(times[0]), float(times[-1])
 
     # Publication-grade minimalist 3-phase p(t) trace: Authorized -> Impostor -> Authorized
@@ -941,6 +1052,8 @@ def _fmt_cpp_array(arr, name, per_line=8):
     Formats a NumPy array as a row-major C++17 `constexpr float[]` literal.
     """
     flat = np.asarray(arr, dtype=np.float32).ravel()
+    if not np.all(np.isfinite(flat)):
+        raise ValueError(f"Non-finite value encountered while exporting C++ array '{name}'.")
     lines = [f"constexpr float {name}[{len(flat)}] = {{"]
     for i in range(0, len(flat), per_line):
         chunk = ", ".join(f"{float(v):.8e}f" for v in flat[i : i + per_line])
@@ -960,7 +1073,7 @@ def export_esp32_header(nn_model, scaler, locked_th, single_th, auth_driver, hea
     raw_scale = np.asarray(scaler.scale_, dtype=np.float32)
     safe_scale = np.where(raw_scale == 0.0, 1.0, raw_scale).astype(np.float32)
 
-    clean_driver = str(auth_driver).replace("\\", "").replace('"', "").strip() or "Owner"
+    clean_driver = str(auth_driver).replace("\\", "").replace('"', "").replace("\r", " ").replace("\n", " ").strip() or "Owner"
     content = "\n".join([
         "#pragma once",
         "// Auto-generated by firmware/train_esp32_model.py — do not edit manually.",
@@ -1008,6 +1121,14 @@ def main():
     Runs the full training, OOF calibration, Track U evaluation, figure generation,
     and C++17 weight-export pipeline for ESP32-WROVER deployment.
     """
+    # Ensure Windows redirected/piped cp1252 console streams never raise UnicodeEncodeError
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     firmware_dir = os.path.dirname(os.path.abspath(__file__))
     parser = argparse.ArgumentParser(description="DrivePrint ESP32 Training, Evaluation & Export Pipeline")
     parser.add_argument("--data-dir", default=os.path.join(firmware_dir, "Data"), help="Dataset directory (default: firmware/Data)")
@@ -1028,12 +1149,20 @@ def main():
 
     # Extract 16-D active windows with exact chronological stride indices
     X_tr, y_tr, g_tr, s_tr = extract_windows(train_df, return_strides=True)
+    if len(X_tr) == 0 or len(np.unique(y_tr)) < 2:
+        print("[!] Training Data must contain active windows from both authorized (1) and unauthorized (0) drivers.")
+        sys.exit(1)
+
     X_cl, y_cl, g_cl, s_cl = extract_windows(closed_df, return_strides=True)
+    if len(X_cl) == 0 or len(np.unique(y_cl)) < 2:
+        print("[!] Closed-Set Track U evaluation requires active windows from both authorized (1) and unauthorized (0) drivers.")
+        sys.exit(1)
     has_open = open_df is not None
     if has_open:
         X_op, y_op, g_op, s_op = extract_windows(open_df, return_strides=True)
         if len(X_op) == 0 or len(np.unique(y_op)) < 2:
             has_open = False
+            open_df = None
             X_op = y_op = g_op = s_op = None
     else:
         X_op = y_op = g_op = s_op = None
@@ -1121,7 +1250,7 @@ def main():
     print(f"{'Driver':<12} | {'Cohort':<20} | {'Runs':<4} | {'Act. Win':<8} | {'15-Win Err':<12} | {'Guard Err':<12} | {'Pair AUC'}")
     print("-" * 92)
     auth_r = r_cl[y_cl == 1]
-    seen_auth_printed = False
+    seen_auth_drivers = set()
     eval_sets = [("Closed-Set", closed_df, g_cl, y_cl, r_cl, pr_hcl)]
     if has_open:
         eval_sets.append(("Open-Set", open_df, g_op, y_op, r_op, pr_hop))
@@ -1129,14 +1258,14 @@ def main():
         fmap = {fid: str(sub["driver_name"].iloc[0]) for fid, sub in df_e.groupby("_file_id", sort=False)}
         g_s = np.array([g[0] if isinstance(g, tuple) else str(g) for g in g_e])
         drvs = np.array([fmap[g] for g in g_s])
-        for d in sorted(set(drvs)):
-            m = (drvs == d)
+        for d, auth_flag in sorted(set(zip(drvs, y_e)), key=lambda pair: (-int(pair[1]), pair[0])):
+            m = (drvs == d) & (y_e == auth_flag)
             n_runs = len(set(g_s[m]))
             n_win = int(np.sum(m))
-            if y_e[m][0] == 1:
-                if seen_auth_printed:
+            if int(auth_flag) == 1:
+                if set_lbl != "Closed-Set" or d in seen_auth_drivers:
                     continue
-                seen_auth_printed = True
+                seen_auth_drivers.add(d)
                 e15 = np.mean(r_e[m] < locked_th) * 100.0
                 ehw = np.mean(pr_e[m] == 0) * 100.0
                 print(f"{d:<12} | {'Authorized':<20} | {n_runs:>4d} | {n_win:>8d} | {f'FRR {e15:5.1f}%':<12} | {f'FRR {ehw:5.1f}%':<12} | {'N/A'}")
@@ -1164,15 +1293,17 @@ def main():
     pt_path, handoff_stats = save_minimal_handoff_pt(closed_df, open_df, nn_model, scaler, locked_th, args.out_dir)
 
     if handoff_stats is not None:
+        pre_n = handoff_stats.get("pre_alarmed", 0)
+        pre_txt = f"; {pre_n} pre-alarmed excluded" if pre_n > 0 else ""
         if handoff_stats["median_s"] is not None:
             clr_txt = f" | Recovery Clear Median = {handoff_stats['clear_median_s']:.2f} s" if handoff_stats.get("clear_median_s") is not None else ""
             print(
                 f"\nUnbiased Mid-Drive Handoff Alert Time (Table III): "
                 f"Median = {handoff_stats['median_s']:.2f} s | Mean = {handoff_stats['mean_s']:.2f} s{clr_txt} "
-                f"({handoff_stats['detected']}/{handoff_stats['total']} blind takeovers detected)"
+                f"({handoff_stats['detected']}/{handoff_stats['total']} blind takeovers detected{pre_txt})"
             )
         else:
-            print(f"\nUnbiased Mid-Drive Handoff Alert Time: 0/{handoff_stats['total']} takeovers detected")
+            print(f"\nUnbiased Mid-Drive Handoff Alert Time: 0/{handoff_stats['total']} takeovers detected{pre_txt}")
 
     # 5. Serialize Bundle & Export C++17 Header for ESP32 Flash
     auth_drivers = train_df[train_df["is_authorized"] == 1]["driver_name"].unique()

@@ -11,6 +11,7 @@ import os
 import re
 import glob
 import time
+import errno
 import socket
 import struct
 import pandas as pd
@@ -24,6 +25,35 @@ SAMPLING_RATE_HZ = 20
 DT = 1.0 / SAMPLING_RATE_HZ
 DURATION_SECONDS = 10 * 60
 TARGET_SAMPLES = DURATION_SECONDS * SAMPLING_RATE_HZ
+MAX_HELD_UDP_TICKS = 2  # Hold at most 2 missed 50 ms ticks (0.10 s) before pausing and rolling back
+
+# Supported Forza "Data Out" Dash packet lengths:
+#   - 311 B: Forza Motorsport 7 Dash
+#   - 323 B: Forza Horizon 4 Dash
+#   - 324 B: Forza Horizon 5 Dash
+#   - 331 B: Forza Motorsport (2023) Dash (311 B layout + 20 B trailing tire wear / track ordinal)
+VALID_FORZA_SIZES = (311, 323, 324, 331)
+
+_TRANSIENT_UDP_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ECONNRESET", None),
+        getattr(errno, "EMSGSIZE", None),
+        getattr(errno, "WSAECONNRESET", None),
+        getattr(errno, "WSAEMSGSIZE", None),
+    )
+    if code is not None
+)
+_TRANSIENT_UDP_WINERRORS = frozenset((10040, 10054))  # WSAEMSGSIZE, WSAECONNRESET
+
+
+def _is_transient_udp_error(exc: OSError) -> bool:
+    """Returns True for transient UDP socket errors (WSAECONNRESET / WSAEMSGSIZE)."""
+    if isinstance(exc, ConnectionResetError):
+        return True
+    if getattr(exc, "winerror", None) in _TRANSIENT_UDP_WINERRORS:
+        return True
+    return exc.errno in _TRANSIENT_UDP_ERRNOS
 
 
 def prompt_collection_metadata():
@@ -35,8 +65,8 @@ def prompt_collection_metadata():
 
     while True:
         raw_name = input("Name: ").strip()
-        # Strip filesystem-unsafe characters from the driver identifier
-        driver_name = re.sub(r'[\\/*?:"<>|]', "", raw_name).strip()
+        # Strip ASCII control characters and filesystem-unsafe characters from the driver identifier
+        driver_name = re.sub(r'[\x00-\x1f\\/*?:"<>|]', "", raw_name).strip()
         if driver_name:
             break
         print("[!] Please enter a valid driver name.")
@@ -107,14 +137,17 @@ def resolve_output_destination(base_data_dir, driver_name, is_auth, track_name, 
             re.IGNORECASE,
         )
         existing_runs = []
-        for csv_path in glob.glob(os.path.join(base_data_dir, "**", "*.csv"), recursive=True):
+        escaped_base_dir = glob.escape(base_data_dir)
+        for csv_path in glob.glob(os.path.join(escaped_base_dir, "**", "*.csv"), recursive=True):
             match = pattern.match(os.path.basename(csv_path))
             if match:
                 existing_runs.append(int(match.group(1)))
 
         run_num = max(existing_runs, default=0) + 1
-        filename = f"driveprint_{driver_name}_Track{track_name}_Run{run_num}.csv"
-        filepath = os.path.join(target_dir, filename)
+        filepath = os.path.join(target_dir, f"driveprint_{driver_name}_Track{track_name}_Run{run_num}.csv")
+        while os.path.exists(filepath):
+            run_num += 1
+            filepath = os.path.join(target_dir, f"driveprint_{driver_name}_Track{track_name}_Run{run_num}.csv")
     else:
         run_num = 1
         base_filename = f"driveprint_{driver_name}_Track{track_name}"
@@ -133,15 +166,17 @@ def parse_forza_controls(packet: bytes):
     """
     Decodes normalized [throttle, brake, steering] and the active race flag from a
     Forza "Dash" UDP packet:
-      - Forza Horizon 4/5 Dash packet (324 bytes): Accel @ 315, Brake @ 316, Steer @ 320
-      - Forza Motorsport Dash packet  (311 bytes): Accel @ 303, Brake @ 304, Steer @ 308
+      - Forza Horizon 4/5 Dash packet (323 or 324 bytes): Accel @ 315, Brake @ 316, Steer @ 320
+      - Forza Motorsport 7 / (2023) Dash packet (311 or 331 bytes): Accel @ 303, Brake @ 304, Steer @ 308
+    Rejects all other packet lengths.
     """
-    if len(packet) < 311:
+    n = len(packet)
+    if n not in VALID_FORZA_SIZES:
         return False, 0.0, 0.0, 0.0
 
     is_race_on = struct.unpack_from("<i", packet, 0)[0] == 1
 
-    if len(packet) >= 324:
+    if n in (323, 324):
         accel_raw = packet[315]
         brake_raw = packet[316]
         steer_raw = struct.unpack_from("<b", packet, 320)[0]
@@ -182,7 +217,6 @@ def record_telemetry():
     sock.setblocking(False)
 
     data_log = []
-    resume_flags = []  # Marks samples immediately following a pause to suppress derivative spikes
 
     print("\n--- Preparing 10-Minute Recording ---")
     if is_auth == 1:
@@ -194,6 +228,8 @@ def record_telemetry():
 
     recording_started = False
     was_paused = False
+    missed_udp_ticks = 0  # Counts consecutive 50 ms ticks without incoming Forza packets
+    held_ticks = 0        # Counts uncommitted synthetic held rows appended during a brief dropout
     last_controls = (0.0, 0.0, 0.0)
     next_sample_time = time.perf_counter()
 
@@ -204,39 +240,63 @@ def record_telemetry():
                 time.sleep(min(0.002, max(0.0, next_sample_time - current_time)))
                 continue
 
-            # Advance next tick without cumulative timing drift
+            # Advance next tick without cumulative timing drift or immediate back-to-back catch-up ticks
             next_sample_time += DT
-            if current_time - next_sample_time > DT:
-                next_sample_time = current_time
+            if next_sample_time <= current_time:
+                next_sample_time = current_time + DT
 
-            # Drain OS UDP socket buffer to always sample the freshest telemetry frame
+            # Drain OS UDP socket buffer, retaining only the freshest valid Forza packet
             latest_data = None
             while True:
                 try:
-                    data, _ = sock.recvfrom(1024)
-                    latest_data = data
-                except (BlockingIOError, ConnectionResetError, OSError):
+                    data, _ = sock.recvfrom(4096)
+                    if len(data) in VALID_FORZA_SIZES:
+                        latest_data = data
+                except BlockingIOError:
                     break
+                except OSError as exc:
+                    if _is_transient_udp_error(exc):
+                        break
+                    raise
 
-            if latest_data is not None and len(latest_data) >= 311:
+            if latest_data is not None:
+                prev_missed_ticks = missed_udp_ticks
+                missed_udp_ticks = 0
                 is_race_on, throttle, brake, steering = parse_forza_controls(latest_data)
 
                 if not is_race_on:
+                    if held_ticks > 0:
+                        del data_log[-held_ticks:]
+                        held_ticks = 0
                     was_paused = True
                     continue
 
+                held_ticks = 0
                 if not recording_started:
                     recording_started = True
                     was_paused = False
                     print("[+] Active driving telemetry detected! 10-minute recording started...")
 
                 last_controls = (throttle, brake, steering)
+                is_resumed = was_paused or (prev_missed_ticks >= 2)
             else:
                 # Before driving begins or while paused in menus, keep waiting
                 if not recording_started or was_paused:
                     continue
-                # Hold previous valid sample if a single 50 ms slot missed a 60 Hz UDP packet
+                missed_udp_ticks += 1
+                # Pause cleanly and roll back uncommitted held rows if UDP stream drops beyond brief hold
+                if missed_udp_ticks > MAX_HELD_UDP_TICKS:
+                    if held_ticks > 0:
+                        del data_log[-held_ticks:]
+                        held_ticks = 0
+                    missed_udp_ticks = 0
+                    was_paused = True
+                    print("[!] Forza UDP stream interrupted. Pausing until packets resume...")
+                    continue
+                # Hold previous valid sample briefly across a transient 50-100 ms UDP hiccup
                 throttle, brake, steering = last_controls
+                held_ticks += 1
+                is_resumed = False
 
             sample_idx = len(data_log)
             data_log.append({
@@ -248,14 +308,17 @@ def record_telemetry():
                 "throttle": round(throttle, 4),
                 "brake": round(brake, 4),
                 "steering": round(steering, 4),
+                "_resumed": is_resumed,
             })
-            resume_flags.append(was_paused)
             was_paused = False
 
         if len(data_log) >= TARGET_SAMPLES:
             print("\n[+] 10 minutes (12,000 samples) reached. Stopping recording.")
 
     except KeyboardInterrupt:
+        if held_ticks > 0:
+            del data_log[-held_ticks:]
+            held_ticks = 0
         print("\n[!] Recording manually interrupted by user.")
 
     finally:
@@ -268,11 +331,11 @@ def record_telemetry():
             d_th = (df["throttle"].diff() / DT).fillna(0.0)
             d_st = (df["steering"].diff() / DT).fillna(0.0)
 
-            # Zero out single-frame derivative discontinuities right after unpausing
-            if any(resume_flags):
-                resume_mask = pd.Series(resume_flags, index=df.index)
-                d_th[resume_mask] = 0.0
-                d_st[resume_mask] = 0.0
+            # Zero out single-frame derivative discontinuities right after unpausing or UDP gaps
+            resume_mask = df["_resumed"].astype(bool)
+            if resume_mask.any():
+                d_th.loc[resume_mask] = 0.0
+                d_st.loc[resume_mask] = 0.0
 
             df["d_throttle"] = d_th.round(4)
             df["d_steering"] = d_st.round(4)

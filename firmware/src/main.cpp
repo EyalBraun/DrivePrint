@@ -18,8 +18,10 @@
 #include <SD_MMC.h>
 #include <ESP32Servo.h>
 #include <ps5Controller.h>
+#include <esp_system.h>
 #include <ctype.h>
 #include <string.h>
+#include <sys/stat.h>
 #include "Config.h"
 
 #if !DATA_COLLECTION_MODE
@@ -35,17 +37,33 @@ Servo steeringServo;
 Servo esc;
 
 uint32_t lastSampleMs = 0;
-bool hasPreviousSample = false;
 float previousNormSteering = 0.0f;
 float previousNormThrottle = 0.0f;
+volatile bool g_ps5FreshPacket = false;
+
+/**
+ * @brief Callback invoked by `ps5-esp32` on Core 0 after a fresh HID report has
+ *        been copied into `ps5.data`, releasing the post-reconnect failsafe hold.
+ */
+void onPs5PacketEvent() {
+    g_ps5FreshPacket = true;
+}
 
 constexpr float FIXED_DT_SEC = static_cast<float>(SAMPLE_INTERVAL_MS) / 1000.0f; // 0.05 s (20 Hz)
 constexpr uint32_t TARGET_TRIAL_SAMPLES = TRIAL_DURATION_MS / SAMPLE_INTERVAL_MS; // 6,000 samples
+
+// Compile-time safety check preventing inverted or out-of-range steering endpoints
+static_assert(STEERING_MIN_DEG >= 0 && STEERING_MIN_DEG <= STEERING_CENTER_DEG &&
+              STEERING_CENTER_DEG <= STEERING_MAX_DEG && STEERING_MAX_DEG <= 180,
+              "Steering endpoints must satisfy 0 <= STEERING_MIN_DEG <= STEERING_CENTER_DEG <= STEERING_MAX_DEG <= 180.");
 
 // ============================================================================
 // PASSIVE BUZZER DRIVER & NON-BLOCKING BACKGROUND ALARM TASK
 // ============================================================================
 volatile bool g_alarmBuzzing = false;
+#if !DATA_COLLECTION_MODE
+SemaphoreHandle_t g_buzzerMutex = nullptr;
+#endif
 
 /**
  * @brief Generates a square-wave tone on a passive piezo buzzer without consuming
@@ -55,7 +73,9 @@ void safeBeep(uint32_t freqHz, uint32_t durationMs) {
     if (freqHz == 0 || durationMs == 0) return;
     const uint32_t periodUs = 1000000UL / freqHz;
     const uint32_t halfPeriodUs = periodUs / 2;
-    const uint32_t cycles = (durationMs * 1000UL) / periodUs;
+    if (periodUs == 0 || halfPeriodUs == 0) return;
+    const uint32_t cycles = static_cast<uint32_t>(
+        (static_cast<uint64_t>(durationMs) * 1000ULL) / periodUs);
     for (uint32_t i = 0; i < cycles; i++) {
         digitalWrite(BUZZER_PIN, HIGH);
         delayMicroseconds(halfPeriodUs);
@@ -72,15 +92,56 @@ void safeBeep(uint32_t freqHz, uint32_t durationMs) {
 void alarmBuzzerTask(void* /*param*/) {
     for (;;) {
         if (g_alarmBuzzing) {
-            safeBeep(2700, 150);
+            if (g_buzzerMutex != nullptr && xSemaphoreTake(g_buzzerMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                if (g_alarmBuzzing) {
+                    safeBeep(2700, 150);
+                }
+                xSemaphoreGive(g_buzzerMutex);
+            }
             vTaskDelay(pdMS_TO_TICKS(120));
         } else {
-            digitalWrite(BUZZER_PIN, LOW);
+            if (g_buzzerMutex != nullptr && xSemaphoreTake(g_buzzerMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                digitalWrite(BUZZER_PIN, LOW);
+                xSemaphoreGive(g_buzzerMutex);
+            }
             vTaskDelay(pdMS_TO_TICKS(40));
         }
     }
 }
+
+/**
+ * @brief Plays a tone from Core 1 while holding `g_buzzerMutex`, guaranteeing
+ *        race-free exclusive access to `BUZZER_PIN` across both ESP32 cores.
+ */
+void playToneLocked(uint32_t freqHz, uint32_t durationMs) {
+    if (g_buzzerMutex == nullptr) {
+        safeBeep(freqHz, durationMs);
+        return;
+    }
+    if (xSemaphoreTake(g_buzzerMutex, pdMS_TO_TICKS(300)) == pdTRUE) {
+        safeBeep(freqHz, durationMs);
+        xSemaphoreGive(g_buzzerMutex);
+    }
+}
 #endif
+
+/**
+ * @brief Maps ESP-IDF boot reset reason enum to a concise diagnostic string
+ *        for objective brownout stress-test verification.
+ */
+const char* resetReasonToString(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:  return "POWERON";
+        case ESP_RST_SW:       return "SOFTWARE";
+        case ESP_RST_PANIC:    return "PANIC";
+        case ESP_RST_INT_WDT:  return "INT_WDT";
+        case ESP_RST_TASK_WDT: return "TASK_WDT";
+        case ESP_RST_WDT:      return "WDT";
+        case ESP_RST_BROWNOUT: return "BROWNOUT (VOLTAGE DROOP!)";
+        case ESP_RST_EXT:      return "EXTERNAL_PIN";
+        default:               return "OTHER";
+    }
+}
 
 /**
  * @brief Immediately centers steering and sets the ESC to neutral stop.
@@ -137,11 +198,18 @@ void readNormalizedControls(float& outThrottle, float& outBrake, float& outSteer
 }
 
 /**
- * @brief Drives physical steering servo and ESC motor outputs (honoring safety & alarm locks).
+ * @brief Drives physical steering servo and ESC motor outputs (honoring anti-stall
+ *        mechanical endpoints and safety/alarm locks).
+ *        Note: Endpoint trimming applies strictly to physical PWM actuation and
+ *        never alters the raw normalized [-1, +1] biometric telemetry stream.
  */
 void driveVehicleActuators(float normThrottle, float normBrake, float normSteering, bool immobilizeMotor = false) {
+    const float steerSpan = (normSteering >= 0.0f)
+        ? static_cast<float>(STEERING_MAX_DEG - STEERING_CENTER_DEG)
+        : static_cast<float>(STEERING_CENTER_DEG - STEERING_MIN_DEG);
+
     const int steeringDeg = constrain(
-        static_cast<int>(roundf(STEERING_CENTER_DEG + normSteering * (STEERING_MAX_DEG - STEERING_CENTER_DEG))),
+        static_cast<int>(roundf(STEERING_CENTER_DEG + normSteering * steerSpan)),
         STEERING_MIN_DEG,
         STEERING_MAX_DEG);
 
@@ -162,6 +230,7 @@ void driveVehicleActuators(float normThrottle, float normBrake, float normSteeri
 #if !DATA_COLLECTION_MODE
 
 DrivePrintBiometricGuard biometricGuard;
+bool hasPreviousSample = false;
 bool previousTriangle = false;
 
 /**
@@ -171,7 +240,23 @@ bool previousTriangle = false;
  */
 void tickLiveGuard20Hz() {
     const bool connected = ps5.isConnected();
-    const bool triangle = connected && ps5.Triangle();
+    if (!connected) {
+        applyFailsafe();
+        g_alarmBuzzing = false;
+        hasPreviousSample = false;
+        previousTriangle = false;
+        biometricGuard.reset();
+        return;
+    }
+
+    if (!g_ps5FreshPacket) {
+        applyFailsafe();
+        g_alarmBuzzing = false;
+        hasPreviousSample = false;
+        return;
+    }
+
+    const bool triangle = ps5.Triangle();
 
     // Triangle button manually resets guard state, derivative history, and active alarm
     if (triangle && !previousTriangle) {
@@ -181,14 +266,6 @@ void tickLiveGuard20Hz() {
         Serial.println("[GUARD] Manual state reset via Triangle button.");
     }
     previousTriangle = triangle;
-
-    if (!connected) {
-        applyFailsafe();
-        g_alarmBuzzing = false;
-        hasPreviousSample = false;
-        biometricGuard.reset();
-        return;
-    }
 
     float normThrottle = 0.0f, normBrake = 0.0f, normSteering = 0.0f;
     readNormalizedControls(normThrottle, normBrake, normSteering);
@@ -241,10 +318,12 @@ bool trialActive = false;
 uint32_t currentRunNumber = 1;
 uint32_t sampleSequence = 0;
 uint32_t samplesSinceFlush = 0;
+size_t expectedFileBytes = 0;
 uint32_t trialStartMs = 0;
 String trialPath;
 bool previousCircle = false;
 bool previousCross = false;
+bool resetDerivAfterDisconnect = false;
 
 /** @brief Plays a 4-tone ascending chime signaling clean 5-minute recording completion. */
 void beepTrialComplete() {
@@ -327,27 +406,35 @@ String resolveTargetFolder() {
 uint32_t findMaxAuthorizedRunInDir(const char* dirPath, const char* driverName, char track) {
     uint32_t maxRun = 0;
     File dir = SD_MMC.open(dirPath);
-    if (!dir || !dir.isDirectory()) return 0;
+    if (!dir) return 0;
+    if (!dir.isDirectory()) {
+        dir.close();
+        return 0;
+    }
 
     char prefix[96];
     snprintf(prefix, sizeof(prefix), "driveprint_%s_Track%c_Run", driverName, track);
     const size_t prefixLen = strlen(prefix);
 
-    File entry = dir.openNextFile();
-    while (entry) {
-        if (!entry.isDirectory()) {
-            const char* rawName = entry.name();
+    bool isDir = false;
+    String entryName = dir.getNextFileName(&isDir);
+    while (entryName.length() > 0) {
+        if (!isDir) {
+            const char* rawName = entryName.c_str();
             const char* baseName = strrchr(rawName, '/');
             baseName = baseName ? (baseName + 1) : rawName;
-            if (strncasecmp(baseName, prefix, prefixLen) == 0) {
+            if (strncasecmp(baseName, prefix, prefixLen) == 0 &&
+                isdigit(static_cast<unsigned char>(baseName[prefixLen]))) {
                 unsigned long parsedRun = 0;
-                if (sscanf(baseName + prefixLen, "%lu", &parsedRun) == 1 && parsedRun > maxRun) {
+                if (sscanf(baseName + prefixLen, "%lu", &parsedRun) == 1 &&
+                    parsedRun < UINT32_MAX &&
+                    parsedRun > maxRun) {
                     maxRun = static_cast<uint32_t>(parsedRun);
                 }
             }
         }
-        entry.close();
-        entry = dir.openNextFile();
+        isDir = false;
+        entryName = dir.getNextFileName(&isDir);
     }
     dir.close();
     return maxRun;
@@ -365,10 +452,15 @@ String buildSessionFilePath(uint32_t& outRunNumber) {
         uint32_t highestU = findMaxAuthorizedRunInDir(SD_DATA_ROOT "/eval Data/Authorized_U_data", SESSION_DRIVER_NAME, track);
         if (highestU > highest) highest = highestU;
 
-        outRunNumber = highest + 1;
+        outRunNumber = (highest < UINT32_MAX) ? (highest + 1) : UINT32_MAX;
         char pathBuf[192];
         snprintf(pathBuf, sizeof(pathBuf), "%s/driveprint_%s_Track%c_Run%lu.csv",
                  targetDir.c_str(), SESSION_DRIVER_NAME, track, static_cast<unsigned long>(outRunNumber));
+        while (SD_MMC.exists(pathBuf) && outRunNumber < UINT32_MAX) {
+            outRunNumber++;
+            snprintf(pathBuf, sizeof(pathBuf), "%s/driveprint_%s_Track%c_Run%lu.csv",
+                     targetDir.c_str(), SESSION_DRIVER_NAME, track, static_cast<unsigned long>(outRunNumber));
+        }
         return String(pathBuf);
     } else {
         outRunNumber = 1;
@@ -388,18 +480,43 @@ String buildSessionFilePath(uint32_t& outRunNumber) {
 }
 
 /**
- * @brief Flushes and closes a completed 5-minute recording, engages neutral failsafe,
- *        and plays the 4-tone completion chime.
+ * @brief Flushes the active MicroSD CSV stream and verifies on-disk persistence
+ *        via POSIX `stat()`, because Arduino-ESP32 `File::flush()` discards I/O errors.
+ */
+bool flushAndVerifyTrialFile() {
+    if (!trialFile) return false;
+    trialFile.flush();
+    struct stat st;
+    const String vfsPath = String(SD_MOUNT_POINT) + trialPath;
+    if (stat(vfsPath.c_str(), &st) != 0) {
+        return false;
+    }
+    return (st.st_size >= 0) && (static_cast<size_t>(st.st_size) >= expectedFileBytes);
+}
+
+/**
+ * @brief Engages neutral failsafe, flushes and verifies a completed 5-minute recording,
+ *        closes the file, and plays the 4-tone completion chime.
  */
 void finalizeTrial() {
     if (!trialActive) return;
+    applyFailsafe();
     const uint32_t elapsedSec = (millis() - trialStartMs) / 1000UL;
+    bool flushOk = true;
     if (trialFile) {
-        trialFile.flush();
+        flushOk = flushAndVerifyTrialFile();
         trialFile.close();
     }
     trialActive = false;
-    applyFailsafe();
+    expectedFileBytes = 0;
+    if (!flushOk) {
+        sdReady = false;
+        beepError();
+        lastSampleMs = millis();
+        Serial.printf("\n[SD] ERROR: Final flush/stat verification failed for: %s\n",
+                      trialPath.c_str());
+        return;
+    }
     beepTrialComplete();
     lastSampleMs = millis();
     Serial.printf("\n[TRIAL COMPLETE] 5-minute recording (%lu s, %lu samples) saved to: %s\n",
@@ -409,28 +526,35 @@ void finalizeTrial() {
 }
 
 /**
- * @brief Safely stops an active recording early (via CROSS button or SD write error)
- *        and renames the file with an `_under5min_<MM>m<SS>s.csv` tag.
+ * @brief Immediately engages failsafe, safely stops an active recording early (via CROSS
+ *        button or SD write error), and renames the file with an `_under5min_<MM>m<SS>s.csv` tag.
  */
 void cancelTrialEarly() {
     if (!trialActive) return;
+    applyFailsafe();
     const uint32_t elapsedSec = (millis() - trialStartMs) / 1000UL;
     if (trialFile) {
         trialFile.flush();
         trialFile.close();
     }
     trialActive = false;
-    applyFailsafe();
+    expectedFileBytes = 0;
 
-    String newPath = trialPath;
-    if (newPath.endsWith(".csv")) {
-        newPath = newPath.substring(0, newPath.length() - 4);
+    String basePath = trialPath;
+    if (basePath.endsWith(".csv")) {
+        basePath = basePath.substring(0, basePath.length() - 4);
     }
     char suffix[48];
-    snprintf(suffix, sizeof(suffix), "_under5min_%02lum%02lus.csv",
+    snprintf(suffix, sizeof(suffix), "_under5min_%02lum%02lus",
              static_cast<unsigned long>(elapsedSec / 60),
              static_cast<unsigned long>(elapsedSec % 60));
-    newPath += String(suffix);
+    // Ensure rename target never collides on FAT32 if two trials cancel at the same duration
+    String newPath = basePath + String(suffix) + ".csv";
+    uint32_t dupSuffix = 2;
+    while (SD_MMC.exists(newPath.c_str())) {
+        newPath = basePath + String(suffix) + "_" + String(dupSuffix) + ".csv";
+        dupSuffix++;
+    }
     if (SD_MMC.rename(trialPath.c_str(), newPath.c_str())) {
         trialPath = newPath;
     }
@@ -441,11 +565,12 @@ void cancelTrialEarly() {
 }
 
 /**
- * @brief Opens a new CSV file on MicroSD, plays the start chime, and synchronizes
- *        the 20 Hz timer so Sample 0 starts cleanly after the chime finishes.
+ * @brief Engages failsafe, opens and verifies a new CSV file on MicroSD, plays the start
+ *        chime, and schedules Sample 0 immediately at `t = 0.000 s` after the chime finishes.
  */
 bool startTrial() {
     if (trialActive) return false;
+    applyFailsafe();
     if (!sdReady) {
         Serial.println("[SD] ERROR: MicroSD card not ready!");
         beepError();
@@ -460,8 +585,35 @@ bool startTrial() {
         lastSampleMs = millis();
         return false;
     }
-    trialFile.println("timestamp_s,driver_name,is_authorized,track,run_number,throttle,brake,steering,d_throttle,d_steering");
-    trialFile.flush();
+
+    expectedFileBytes = 0;
+    char headerBuf[128];
+    const int headerLen = snprintf(
+        headerBuf,
+        sizeof(headerBuf),
+        "%s",
+        "timestamp_s,driver_name,is_authorized,track,run_number,throttle,brake,steering,d_throttle,d_steering\n");
+    if (headerLen <= 0 || static_cast<size_t>(headerLen) >= sizeof(headerBuf)) {
+        Serial.printf("[SD] ERROR: CSV header formatting failed for: %s\n", trialPath.c_str());
+        trialFile.close();
+        sdReady = false;
+        beepError();
+        lastSampleMs = millis();
+        return false;
+    }
+    const size_t expectedHeaderBytes = static_cast<size_t>(headerLen);
+    const size_t headerWritten = trialFile.write(
+        reinterpret_cast<const uint8_t*>(headerBuf), expectedHeaderBytes);
+    expectedFileBytes = expectedHeaderBytes;
+    if (headerWritten != expectedHeaderBytes || !flushAndVerifyTrialFile()) {
+        Serial.printf("[SD] ERROR: Failed writing/flushing CSV header to: %s\n", trialPath.c_str());
+        trialFile.close();
+        expectedFileBytes = 0;
+        sdReady = false;
+        beepError();
+        lastSampleMs = millis();
+        return false;
+    }
 
     // Play start confirmation chime BEFORE resetting hardware sample clock to avoid initial tick skew
     beepTrialStarted();
@@ -470,8 +622,10 @@ bool startTrial() {
     samplesSinceFlush = 0;
     previousNormThrottle = 0.0f;
     previousNormSteering = 0.0f;
+    resetDerivAfterDisconnect = false;
     trialStartMs = millis();
-    lastSampleMs = trialStartMs;
+    // Schedule Sample 0 at t = 0.000 s so a 5-minute trial captures all 6,000 samples (0.000..299.950 s)
+    lastSampleMs = trialStartMs - SAMPLE_INTERVAL_MS;
     trialActive = true;
 
     Serial.printf("\n[TRIAL STARTED] File: %s\n", trialPath.c_str());
@@ -479,12 +633,17 @@ bool startTrial() {
 }
 
 /**
- * @brief Appends a single 20 Hz telemetry row to the active MicroSD CSV and flushes periodically.
+ * @brief Formats and appends a single 20 Hz telemetry row to the active MicroSD CSV,
+ *        verifying exact write length and periodic on-disk flush persistence via `stat()`.
  */
 void writeSample(float timestamp_s, float throttle, float brake, float steering,
                  float dThrottle, float dSteering) {
     if (!trialActive || !trialFile) return;
-    const size_t written = trialFile.printf(
+
+    char rowBuf[256];
+    const int rowLen = snprintf(
+        rowBuf,
+        sizeof(rowBuf),
         "%.3f,%s,%d,%c,%lu,%.4f,%.4f,%.4f,%.4f,%.4f\n",
         timestamp_s,
         SESSION_DRIVER_NAME,
@@ -493,14 +652,36 @@ void writeSample(float timestamp_s, float throttle, float brake, float steering,
         static_cast<unsigned long>(currentRunNumber),
         throttle, brake, steering, dThrottle, dSteering);
 
-    if (written == 0) {
-        cancelTrialEarly();
+    if (rowLen <= 0 || static_cast<size_t>(rowLen) >= sizeof(rowBuf)) {
+        Serial.println("[SD] ERROR: CSV row formatting failed or truncated!");
         sdReady = false;
+        cancelTrialEarly();
         return;
     }
+
+    const size_t expectedRowBytes = static_cast<size_t>(rowLen);
+    const size_t written = trialFile.write(
+        reinterpret_cast<const uint8_t*>(rowBuf), expectedRowBytes);
+    if (written != expectedRowBytes) {
+        Serial.printf("[SD] ERROR: Short write (%u/%u bytes) to: %s\n",
+                      static_cast<unsigned int>(written),
+                      static_cast<unsigned int>(expectedRowBytes),
+                      trialPath.c_str());
+        sdReady = false;
+        cancelTrialEarly();
+        return;
+    }
+
+    expectedFileBytes += expectedRowBytes;
     if (++samplesSinceFlush >= SD_FLUSH_EVERY_N_SAMPLES) {
-        trialFile.flush();
         samplesSinceFlush = 0;
+        if (!flushAndVerifyTrialFile()) {
+            Serial.printf("[SD] ERROR: MicroSD flush/stat verification failed for: %s\n",
+                          trialPath.c_str());
+            sdReady = false;
+            cancelTrialEarly();
+            return;
+        }
     }
 }
 
@@ -511,8 +692,50 @@ void writeSample(float timestamp_s, float throttle, float brake, float steering,
 void tickDataCollector20Hz() {
     const uint32_t now = millis();
     const bool connected = ps5.isConnected();
-    const bool circle = connected && ps5.Circle();
-    const bool cross  = connected && ps5.Cross();
+
+    if (trialActive && sampleSequence >= TARGET_TRIAL_SAMPLES) {
+        finalizeTrial();
+        return;
+    }
+
+    if (!connected) {
+        applyFailsafe();
+        previousCircle = false;
+        previousCross = false;
+        if (trialActive) {
+            if (now - trialStartMs >= TRIAL_DURATION_MS) {
+                finalizeTrial();
+                return;
+            }
+            const float timestamp_s = static_cast<float>(sampleSequence) * FIXED_DT_SEC;
+            writeSample(timestamp_s, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+            if (trialActive) {
+                sampleSequence++;
+                if (sampleSequence >= TARGET_TRIAL_SAMPLES ||
+                    (millis() - trialStartMs >= TRIAL_DURATION_MS)) {
+                    finalizeTrial();
+                }
+            }
+            previousNormThrottle = 0.0f;
+            previousNormSteering = 0.0f;
+            resetDerivAfterDisconnect = true;
+        }
+        return;
+    }
+
+    if (!g_ps5FreshPacket) {
+        applyFailsafe();
+        if (trialActive) {
+            resetDerivAfterDisconnect = true;
+            if (now - trialStartMs >= TRIAL_DURATION_MS) {
+                finalizeTrial();
+            }
+        }
+        return;
+    }
+
+    const bool circle = ps5.Circle();
+    const bool cross  = ps5.Cross();
 
     if (!trialActive) {
         if (circle && !previousCircle) {
@@ -522,49 +745,35 @@ void tickDataCollector20Hz() {
             return;
         }
     } else {
-        if (sampleSequence >= TARGET_TRIAL_SAMPLES || (now - trialStartMs >= TRIAL_DURATION_MS)) {
-            finalizeTrial();
-            previousCircle = circle;
-            previousCross = cross;
-            return;
-        }
         if (cross && !previousCross) {
-            cancelTrialEarly();
             previousCircle = circle;
             previousCross = cross;
+            cancelTrialEarly();
             return;
         }
     }
     previousCircle = circle;
     previousCross = cross;
 
-    if (!connected) {
-        applyFailsafe();
-        if (trialActive) {
-            const float timestamp_s = static_cast<float>(sampleSequence) * FIXED_DT_SEC;
-            writeSample(timestamp_s, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-            sampleSequence++;
-            previousNormThrottle = 0.0f;
-            previousNormSteering = 0.0f;
-        }
-        return;
-    }
-
     float normThrottle = 0.0f, normBrake = 0.0f, normSteering = 0.0f;
     readNormalizedControls(normThrottle, normBrake, normSteering);
     driveVehicleActuators(normThrottle, normBrake, normSteering, false);
 
     float dThrottle = 0.0f, dSteering = 0.0f;
-    if (trialActive && sampleSequence > 0) {
+    if (trialActive && sampleSequence > 0 && !resetDerivAfterDisconnect) {
         dThrottle = (normThrottle - previousNormThrottle) / FIXED_DT_SEC;
         dSteering = (normSteering - previousNormSteering) / FIXED_DT_SEC;
     }
+    resetDerivAfterDisconnect = false;
     if (trialActive) {
         const float timestamp_s = static_cast<float>(sampleSequence) * FIXED_DT_SEC;
         writeSample(timestamp_s, normThrottle, normBrake, normSteering, dThrottle, dSteering);
-        sampleSequence++;
-        if (sampleSequence >= TARGET_TRIAL_SAMPLES) {
-            finalizeTrial();
+        if (trialActive) {
+            sampleSequence++;
+            if (sampleSequence >= TARGET_TRIAL_SAMPLES ||
+                (millis() - trialStartMs >= TRIAL_DURATION_MS)) {
+                finalizeTrial();
+            }
         }
     }
     previousNormThrottle = normThrottle;
@@ -578,6 +787,10 @@ void tickDataCollector20Hz() {
 // ============================================================================
 // ARDUINO SETUP
 // ============================================================================
+/**
+ * @brief Initializes Serial diagnostics, PWM actuators (steering + ESC neutral arming),
+ *        operating mode subsystems (TinyML Guard or MicroSD Collector), and PS5 Bluetooth.
+ */
 void setup() {
     Serial.begin(115200);
     delay(500);
@@ -600,11 +813,19 @@ void setup() {
     Serial.println("\n================================================================");
     Serial.println("=== DrivePrint Cyber-Physical Biometric Vehicle System (ESP32) ===");
     Serial.println("================================================================");
+    const esp_reset_reason_t rstReason = esp_reset_reason();
+    Serial.printf("[SYS] Boot Reset Reason: %s\n", resetReasonToString(rstReason));
+    if (rstReason == ESP_RST_BROWNOUT) {
+        Serial.println("[SYS] WARNING: Previous reboot was caused by a voltage brownout!");
+    }
+    Serial.printf("[SERVO] Steering Endpoints: [%d..%d] deg (Center: %d)\n",
+                  STEERING_MIN_DEG, STEERING_MAX_DEG, STEERING_CENTER_DEG);
     Serial.println("[ESC] Arming ESC at neutral (1500 us) for 2 seconds...");
     delay(2000);
 
 #if !DATA_COLLECTION_MODE
     biometricGuard.begin(GUARD_CUSTOM_THRESHOLD);
+    g_buzzerMutex = xSemaphoreCreateMutex();
     xTaskCreatePinnedToCore(alarmBuzzerTask, "AlarmBuzzer", 2048, nullptr, 1, nullptr, 0);
 
     Serial.println("[MODE] >>> LIVE BIOMETRIC TINYML GUARD ACTIVE <<<");
@@ -630,6 +851,9 @@ void setup() {
 #endif
 
     Serial.printf("[PS5] Waiting for PlayStation controller (%s)...\n", PS5_CONTROLLER_MAC);
+    g_ps5FreshPacket = false;
+    memset(&ps5.data, 0, sizeof(ps5.data));
+    ps5.attach(onPs5PacketEvent);
     ps5.begin(PS5_CONTROLLER_MAC);
     lastSampleMs = millis();
 }
@@ -637,24 +861,58 @@ void setup() {
 // ============================================================================
 // ARDUINO MAIN LOOP
 // ============================================================================
+/**
+ * @brief Monitors PlayStation Bluetooth connection transitions, emits periodic status
+ *        heartbeats in collector mode, and dispatches deterministic 20 Hz control ticks.
+ */
 void loop() {
-    const uint32_t now = millis();
+    uint32_t now = millis();
 
     // Monitor Bluetooth controller connection transitions
     static bool wasConnected = false;
     const bool currentConnected = ps5.isConnected();
     if (currentConnected && !wasConnected) {
         wasConnected = true;
+        // Hold neutral failsafe until Core 0 delivers a fresh post-reconnect HID report
+        g_ps5FreshPacket = false;
+        applyFailsafe();
         Serial.println("\n[PS5] >>> CONTROLLER CONNECTED! <<<");
+#if !DATA_COLLECTION_MODE
+        g_alarmBuzzing = false;
+        playToneLocked(1800, 120);
+#else
         safeBeep(1800, 120);
+#endif
+        // Refresh both `lastSampleMs` and `now` after blocking beep to prevent unsigned underflow
         lastSampleMs = millis();
+        now = lastSampleMs;
     } else if (!currentConnected && wasConnected) {
         wasConnected = false;
-        Serial.println("\n[PS5] >>> CONTROLLER DISCONNECTED! Failsafe Active. <<<");
-        g_alarmBuzzing = false;
-        safeBeep(600, 180);
+        // Engage motor/steering failsafe immediately BEFORE any Serial print or blocking beep
         applyFailsafe();
+        g_ps5FreshPacket = false;
+        memset(&ps5.data, 0, sizeof(ps5.data));
+        g_alarmBuzzing = false;
+#if !DATA_COLLECTION_MODE
+        // Immediately reset guard state and button edge tracker so reconnect starts cleanly
+        biometricGuard.reset();
+        hasPreviousSample = false;
+        previousTriangle = false;
+#else
+        // Reset button edge trackers and suppress reconnect derivative spikes
+        previousCircle = false;
+        previousCross = false;
+        resetDerivAfterDisconnect = true;
+#endif
+        Serial.println("\n[PS5] >>> CONTROLLER DISCONNECTED! Failsafe Active. <<<");
+#if !DATA_COLLECTION_MODE
+        playToneLocked(600, 180);
+#else
+        safeBeep(600, 180);
+#endif
+        // Refresh both `lastSampleMs` and `now` after blocking beep to prevent unsigned underflow
         lastSampleMs = millis();
+        now = lastSampleMs;
     }
 
 #if DATA_COLLECTION_MODE
@@ -688,7 +946,7 @@ void loop() {
 #endif
     }
 
-    if (!currentConnected) {
+    if (!currentConnected || !g_ps5FreshPacket) {
         applyFailsafe();
     }
 
