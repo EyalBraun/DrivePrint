@@ -79,6 +79,13 @@
 #define PS5_CONTROLLER_MAC               "00:00:00:00:00:00"
 #endif
 
+// Maximum allowed age (ms) of the latest PS5 HID report before engaging actuator failsafe.
+// DualSense streams continuously (~250 Hz / 4 ms), whereas Classic BT L2CAP teardown after
+// RF dropout or battery pull can take 2-20 s; this watchdog bounds runaway latency to 250 ms.
+#ifndef PS5_PACKET_TIMEOUT_MS
+#define PS5_PACKET_TIMEOUT_MS            250UL
+#endif
+
 
 // ============================================================================
 // ESP32-WROVER GPIO PIN ASSIGNMENTS
@@ -104,7 +111,9 @@
 // ============================================================================
 // MICROSD STORAGE STRUCTURE (MATCHES firmware/Data & sim/Data HIERARCHY)
 // ============================================================================
+#ifndef SD_MOUNT_POINT
 #define SD_MOUNT_POINT                   "/sdcard"
+#endif
 #define SD_DATA_ROOT                     "/Data"
 #define SD_FLUSH_EVERY_N_SAMPLES         10U       // Flush CSV buffer every 10 samples (500 ms)
 

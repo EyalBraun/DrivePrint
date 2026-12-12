@@ -14,17 +14,23 @@
  */
 
 #include <Arduino.h>
-#include <FS.h>
-#include <SD_MMC.h>
 #include <ESP32Servo.h>
 #include <ps5Controller.h>
 #include <esp_system.h>
+#include <atomic>
+#include <cmath>
 #include <ctype.h>
+#include <stdint.h>
 #include <string.h>
-#include <sys/stat.h>
 #include "Config.h"
 
-#if !DATA_COLLECTION_MODE
+#if DATA_COLLECTION_MODE
+#include <FS.h>
+#include <SD_MMC.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#else
 #include "DrivePrintTinyML.h"
 #endif
 
@@ -39,28 +45,135 @@ Servo esc;
 uint32_t lastSampleMs = 0;
 float previousNormSteering = 0.0f;
 float previousNormThrottle = 0.0f;
-volatile bool g_ps5FreshPacket = false;
 
 /**
- * @brief Callback invoked by `ps5-esp32` on Core 0 after a fresh HID report has
- *        been copied into `ps5.data`, releasing the post-reconnect failsafe hold.
+ * @brief Thread-safe snapshot of PlayStation DualSense inputs synchronized across
+ *        Core 0 (Bluetooth callback) and Core 1 (20 Hz control loop) via `g_ps5Mux`.
+ */
+struct Ps5Snapshot {
+    int8_t lx;
+    uint8_t r2;
+    uint8_t l2;
+    bool circle;
+    bool cross;
+    bool triangle;
+    bool fresh;
+    uint32_t lastPacketMs;
+};
+
+portMUX_TYPE g_ps5Mux = portMUX_INITIALIZER_UNLOCKED;
+Ps5Snapshot g_ps5Snapshot = {0, 0, 0, false, false, false, false, 0UL};
+std::atomic<uint32_t> g_ps5ConnectSeq{0};
+uint32_t lastSeenConnectSeq = 0;
+
+/**
+ * @brief Clears the shared PS5 input snapshot atomically under `g_ps5Mux` so stale
+ *        pre-disconnect controls or button states can never be actuated after reconnect.
+ */
+void clearPs5Snapshot() {
+    portENTER_CRITICAL(&g_ps5Mux);
+    g_ps5Snapshot = {0, 0, 0, false, false, false, false, 0UL};
+    portEXIT_CRITICAL(&g_ps5Mux);
+}
+
+/**
+ * @brief Conditionally clears the shared PS5 snapshot only if it still holds the
+ *        exact stale `expectedLastPacketMs` timestamp observed by Core 1, preventing
+ *        a TOCTOU race from discarding a fresh HID report written concurrently by Core 0.
+ */
+void clearStalePs5Snapshot(uint32_t expectedLastPacketMs) {
+    portENTER_CRITICAL(&g_ps5Mux);
+    if (g_ps5Snapshot.fresh && g_ps5Snapshot.lastPacketMs == expectedLastPacketMs) {
+        g_ps5Snapshot = {0, 0, 0, false, false, false, false, 0UL};
+    }
+    portEXIT_CRITICAL(&g_ps5Mux);
+}
+
+/**
+ * @brief Returns an atomic copy of the latest PS5 input snapshot for Core 1.
+ */
+Ps5Snapshot readPs5Snapshot() {
+    Ps5Snapshot copy;
+    portENTER_CRITICAL(&g_ps5Mux);
+    copy = g_ps5Snapshot;
+    portEXIT_CRITICAL(&g_ps5Mux);
+    return copy;
+}
+
+/**
+ * @brief Verifies that `snap` was populated by a live PS5 HID report and has not
+ *        aged past `PS5_PACKET_TIMEOUT_MS`, using signed wrap-safe `millis()` arithmetic.
+ *        Must be called after `readPs5Snapshot()` so `millis()` is sampled post-read.
+ */
+bool isPs5SnapshotFresh(const Ps5Snapshot& snap) {
+    if (!snap.fresh) {
+        return false;
+    }
+    const uint32_t nowMs = millis();
+    const int32_t ageMs = static_cast<int32_t>(nowMs - snap.lastPacketMs);
+    return (ageMs >= -static_cast<int32_t>(SAMPLE_INTERVAL_MS)) &&
+           (ageMs <= static_cast<int32_t>(PS5_PACKET_TIMEOUT_MS));
+}
+
+/**
+ * @brief Callback invoked by `ps5-esp32` on Core 0 on Bluetooth connection before
+ *        the first live HID report arrives; invalidates any pre-disconnect snapshot
+ *        and bumps the reconnect epoch so Core 1 never misses brief reconnects.
+ */
+void onPs5ConnectedEvent() {
+    clearPs5Snapshot();
+    g_ps5ConnectSeq.fetch_add(1, std::memory_order_release);
+}
+
+/**
+ * @brief Callback invoked by `ps5-esp32` on Core 0 strictly after a fresh HID report
+ *        has been copied into `ps5.data`; captures an atomic snapshot and stamps
+ *        `lastPacketMs` via `millis()` under `g_ps5Mux`.
  */
 void onPs5PacketEvent() {
-    g_ps5FreshPacket = true;
+    const Ps5Snapshot snap = {
+        ps5.LStickX(),
+        ps5.R2Value(),
+        ps5.L2Value(),
+        ps5.Circle(),
+        ps5.Cross(),
+        ps5.Triangle(),
+        true,
+        0UL
+    };
+    portENTER_CRITICAL(&g_ps5Mux);
+    g_ps5Snapshot = snap;
+    g_ps5Snapshot.lastPacketMs = millis();
+    portEXIT_CRITICAL(&g_ps5Mux);
 }
 
 constexpr float FIXED_DT_SEC = static_cast<float>(SAMPLE_INTERVAL_MS) / 1000.0f; // 0.05 s (20 Hz)
 constexpr uint32_t TARGET_TRIAL_SAMPLES = TRIAL_DURATION_MS / SAMPLE_INTERVAL_MS; // 6,000 samples
 
-// Compile-time safety check preventing inverted or out-of-range steering endpoints
+// Compile-time safety checks preventing inverted or out-of-range actuator endpoints and timings
 static_assert(STEERING_MIN_DEG >= 0 && STEERING_MIN_DEG <= STEERING_CENTER_DEG &&
               STEERING_CENTER_DEG <= STEERING_MAX_DEG && STEERING_MAX_DEG <= 180,
               "Steering endpoints must satisfy 0 <= STEERING_MIN_DEG <= STEERING_CENTER_DEG <= STEERING_MAX_DEG <= 180.");
+static_assert(SERVO_MIN_US >= 500 && SERVO_MIN_US < SERVO_MAX_US && SERVO_MAX_US <= 2500,
+              "Servo pulse endpoints must satisfy 500 <= SERVO_MIN_US < SERVO_MAX_US <= 2500.");
+static_assert(ESC_MIN_US >= 500 && ESC_MIN_US <= ESC_NEUTRAL_US &&
+              ESC_NEUTRAL_US <= ESC_MAX_US && ESC_MAX_US <= 2500,
+              "ESC pulse limits must satisfy 500 <= ESC_MIN_US <= ESC_NEUTRAL_US <= ESC_MAX_US <= 2500.");
+static_assert(ESC_FAILSAFE_US >= ESC_MIN_US && ESC_FAILSAFE_US <= ESC_MAX_US,
+              "ESC_FAILSAFE_US must lie within [ESC_MIN_US, ESC_MAX_US].");
+static_assert(SAMPLE_INTERVAL_MS > 0UL && TRIAL_DURATION_MS >= SAMPLE_INTERVAL_MS,
+              "Sampling interval and trial duration must be positive.");
+static_assert(PS5_PACKET_TIMEOUT_MS >= SAMPLE_INTERVAL_MS && PS5_PACKET_TIMEOUT_MS <= 5000UL,
+              "PS5_PACKET_TIMEOUT_MS must lie within [SAMPLE_INTERVAL_MS, 5000UL].");
+static_assert(SD_FLUSH_EVERY_N_SAMPLES >= 1U,
+              "SD_FLUSH_EVERY_N_SAMPLES must be at least 1.");
+static_assert(SESSION_IS_AUTHORIZED == 0 || SESSION_IS_AUTHORIZED == 1,
+              "SESSION_IS_AUTHORIZED must be 0 (Unauthorized) or 1 (Authorized).");
 
 // ============================================================================
 // PASSIVE BUZZER DRIVER & NON-BLOCKING BACKGROUND ALARM TASK
 // ============================================================================
-volatile bool g_alarmBuzzing = false;
+std::atomic<bool> g_alarmBuzzing{false};
 #if !DATA_COLLECTION_MODE
 SemaphoreHandle_t g_buzzerMutex = nullptr;
 #endif
@@ -91,9 +204,9 @@ void safeBeep(uint32_t freqHz, uint32_t durationMs) {
  */
 void alarmBuzzerTask(void* /*param*/) {
     for (;;) {
-        if (g_alarmBuzzing) {
+        if (g_alarmBuzzing.load(std::memory_order_relaxed)) {
             if (g_buzzerMutex != nullptr && xSemaphoreTake(g_buzzerMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                if (g_alarmBuzzing) {
+                if (g_alarmBuzzing.load(std::memory_order_relaxed)) {
                     safeBeep(2700, 150);
                 }
                 xSemaphoreGive(g_buzzerMutex);
@@ -155,25 +268,27 @@ void applyFailsafe() {
  * @brief Maps net signed throttle percentage [-100..+100] to ESC PWM microseconds.
  */
 int throttleToPulse(float throttlePercent) {
-    if (fabsf(throttlePercent) < 1.0f) {
+    if (!std::isfinite(throttlePercent) || fabsf(throttlePercent) < 1.0f) {
         return ESC_NEUTRAL_US;
     }
     throttlePercent = constrain(throttlePercent, -100.0f, 100.0f);
-    if (throttlePercent >= 0.0f) {
-        return ESC_NEUTRAL_US + static_cast<int>((ESC_MAX_US - ESC_NEUTRAL_US) * throttlePercent / 100.0f);
-    }
-    return ESC_NEUTRAL_US + static_cast<int>((ESC_NEUTRAL_US - ESC_MIN_US) * throttlePercent / 100.0f);
+    const float span = (throttlePercent >= 0.0f)
+        ? static_cast<float>(ESC_MAX_US - ESC_NEUTRAL_US)
+        : static_cast<float>(ESC_NEUTRAL_US - ESC_MIN_US);
+    const int pulse = ESC_NEUTRAL_US + static_cast<int>(roundf(span * throttlePercent / 100.0f));
+    return constrain(pulse, ESC_MIN_US, ESC_MAX_US);
 }
 
 /**
- * @brief Reads PlayStation DualSense analog triggers and left stick, applying deadband
- *        filtering and symmetric normalization to match Forza ranges:
- *        throttle [0..1], brake [0..1], steering [-1..1].
+ * @brief Normalizes PlayStation DualSense analog triggers and left stick from an
+ *        atomic `Ps5Snapshot`, applying deadband filtering and symmetric scaling to
+ *        match Forza ranges: throttle [0..1], brake [0..1], steering [-1..1].
  */
-void readNormalizedControls(float& outThrottle, float& outBrake, float& outSteering) {
-    const int rawLx = ps5.LStickX();   // Signed int8 range: [-128 .. +127]
-    const int rawR2 = ps5.R2Value();   // Unsigned uint8 range: [0 .. 255]
-    const int rawL2 = ps5.L2Value();   // Unsigned uint8 range: [0 .. 255]
+void normalizeControlsFromSnapshot(const Ps5Snapshot& snap,
+                                   float& outThrottle, float& outBrake, float& outSteering) {
+    const int rawLx = snap.lx;   // Signed int8 range: [-128 .. +127]
+    const int rawR2 = snap.r2;   // Unsigned uint8 range: [0 .. 255]
+    const int rawL2 = snap.l2;   // Unsigned uint8 range: [0 .. 255]
 
     constexpr int TRIGGER_DEADBAND = 20;
     constexpr int STEERING_DEADBAND = 10;
@@ -204,23 +319,22 @@ void readNormalizedControls(float& outThrottle, float& outBrake, float& outSteer
  *        never alters the raw normalized [-1, +1] biometric telemetry stream.
  */
 void driveVehicleActuators(float normThrottle, float normBrake, float normSteering, bool immobilizeMotor = false) {
-    const float steerSpan = (normSteering >= 0.0f)
+    const float safeSteer = std::isfinite(normSteering) ? constrain(normSteering, -1.0f, 1.0f) : 0.0f;
+    const float steerSpan = (safeSteer >= 0.0f)
         ? static_cast<float>(STEERING_MAX_DEG - STEERING_CENTER_DEG)
         : static_cast<float>(STEERING_CENTER_DEG - STEERING_MIN_DEG);
 
     const int steeringDeg = constrain(
-        static_cast<int>(roundf(STEERING_CENTER_DEG + normSteering * steerSpan)),
+        static_cast<int>(roundf(STEERING_CENTER_DEG + safeSteer * steerSpan)),
         STEERING_MIN_DEG,
         STEERING_MAX_DEG);
 
-    const float netThrottlePercent = (normThrottle - normBrake) * 100.0f;
-    const int escPulseUs = throttleToPulse(netThrottlePercent);
-
     steeringServo.write(steeringDeg);
-    if (!ENABLE_MOTOR_OUTPUT || immobilizeMotor) {
+    if (!ENABLE_MOTOR_OUTPUT || immobilizeMotor || !std::isfinite(normThrottle) || !std::isfinite(normBrake)) {
         esc.writeMicroseconds(ESC_FAILSAFE_US);
     } else {
-        esc.writeMicroseconds(escPulseUs);
+        const float netThrottlePercent = (normThrottle - normBrake) * 100.0f;
+        esc.writeMicroseconds(throttleToPulse(netThrottlePercent));
     }
 }
 
@@ -234,41 +348,66 @@ bool hasPreviousSample = false;
 bool previousTriangle = false;
 
 /**
+ * @brief Detects any Core 0 Bluetooth reconnect event (including brief disconnect/reconnect
+ *        cycles completed while Core 1 was blocked) and resets Guard Mode state cleanly.
+ */
+bool consumePs5ReconnectEvent() {
+    const uint32_t seq = g_ps5ConnectSeq.load(std::memory_order_acquire);
+    if (seq == lastSeenConnectSeq) {
+        return false;
+    }
+    lastSeenConnectSeq = seq;
+    g_alarmBuzzing.store(false, std::memory_order_relaxed);
+    biometricGuard.reset();
+    hasPreviousSample = false;
+    previousTriangle = false;
+    return true;
+}
+
+/**
  * @brief Executes one 20 Hz real-time biometric guard cycle: reads PlayStation inputs,
  *        computes first-order derivatives, evaluates the TinyML window every 0.5 s,
  *        updates buzzer alarm state, and actuates steering/ESC outputs.
  */
 void tickLiveGuard20Hz() {
+    consumePs5ReconnectEvent();
     const bool connected = ps5.isConnected();
     if (!connected) {
         applyFailsafe();
-        g_alarmBuzzing = false;
+        clearPs5Snapshot();
+        g_alarmBuzzing.store(false, std::memory_order_relaxed);
         hasPreviousSample = false;
         previousTriangle = false;
         biometricGuard.reset();
         return;
     }
 
-    if (!g_ps5FreshPacket) {
+    const Ps5Snapshot snap = readPs5Snapshot();
+    if (!isPs5SnapshotFresh(snap)) {
         applyFailsafe();
-        g_alarmBuzzing = false;
+        if (snap.fresh) {
+            clearStalePs5Snapshot(snap.lastPacketMs);
+        }
+        g_alarmBuzzing.store(false, std::memory_order_relaxed);
         hasPreviousSample = false;
+        previousTriangle = false;
+        biometricGuard.reset();
         return;
     }
 
-    const bool triangle = ps5.Triangle();
+    const bool triangle = snap.triangle;
 
     // Triangle button manually resets guard state, derivative history, and active alarm
     if (triangle && !previousTriangle) {
         biometricGuard.reset();
-        g_alarmBuzzing = false;
+        g_alarmBuzzing.store(false, std::memory_order_relaxed);
         hasPreviousSample = false;
         Serial.println("[GUARD] Manual state reset via Triangle button.");
     }
     previousTriangle = triangle;
 
     float normThrottle = 0.0f, normBrake = 0.0f, normSteering = 0.0f;
-    readNormalizedControls(normThrottle, normBrake, normSteering);
+    normalizeControlsFromSnapshot(snap, normThrottle, normBrake, normSteering);
 
     float dThrottle = 0.0f, dSteering = 0.0f;
     if (hasPreviousSample) {
@@ -285,7 +424,7 @@ void tickLiveGuard20Hz() {
         normThrottle, normBrake, normSteering, dThrottle, dSteering);
 
     const bool alarmActive = (res.state == GuardState::ALARM);
-    g_alarmBuzzing = alarmActive;
+    g_alarmBuzzing.store(alarmActive, std::memory_order_relaxed);
 
     // Actuate steering & ESC (optionally immobilizes motor during alarm if enabled in Config.h)
     driveVehicleActuators(normThrottle, normBrake, normSteering,
@@ -362,9 +501,49 @@ char normalizedTrackChar() {
     return t;
 }
 
-/** @brief Ensures `path` exists on MicroSD, creating the directory if missing. */
+/** @brief Sanitizes a configured driver identifier for FAT32 filenames and unquoted CSV rows. */
+void sanitizeDriverName(const char* raw, char* out, size_t outSize) {
+    if (out == nullptr || outSize == 0) return;
+    size_t j = 0;
+    if (raw != nullptr) {
+        for (size_t i = 0; raw[i] != '\0' && j + 1 < outSize; i++) {
+            const unsigned char ch = static_cast<unsigned char>(raw[i]);
+            if (ch <= 0x1FU || ch == 0x7FU) continue;
+            if (ch == '/' || ch == '\\' || ch == '*' || ch == '?' ||
+                ch == ':' || ch == '"' || ch == '<' || ch == '>' ||
+                ch == '|' || ch == ',') {
+                continue;
+            }
+            // Skip leading spaces, dots, and CSV formula prefixes (=, +, -, @) before filling output
+            if (j == 0 && (ch == ' ' || ch == '.' || ch == '=' || ch == '+' || ch == '-' || ch == '@')) {
+                continue;
+            }
+            out[j++] = static_cast<char>(ch);
+        }
+    }
+    while (j > 0 && (out[j - 1] == ' ' || out[j - 1] == '.')) {
+        j--;
+    }
+    if (j == 0) {
+        snprintf(out, outSize, "%s", "Owner");
+        return;
+    }
+    out[j] = '\0';
+}
+
+/** @brief Returns a cached FAT32- and CSV-safe driver identifier (max 32 chars). */
+const char* safeDriverName() {
+    static char cached[33] = {};
+    static bool initialized = false;
+    if (!initialized) {
+        sanitizeDriverName(SESSION_DRIVER_NAME, cached, sizeof(cached));
+        initialized = true;
+    }
+    return cached;
+}
+
+/** @brief Ensures `path` exists as a directory on MicroSD (rejects conflicting regular files). */
 bool ensureDirectoryExists(const char* path) {
-    if (SD_MMC.exists(path)) return true;
     return SD_MMC.mkdir(path);
 }
 
@@ -372,14 +551,12 @@ bool ensureDirectoryExists(const char* path) {
  * @brief Creates the structured split directory tree on the MicroSD card if not yet present.
  */
 bool initializeSdHierarchy() {
-    bool ok = true;
-    ok &= ensureDirectoryExists(SD_DATA_ROOT);
-    ok &= ensureDirectoryExists(SD_DATA_ROOT "/Training Data");
-    ok &= ensureDirectoryExists(SD_DATA_ROOT "/eval Data");
-    ok &= ensureDirectoryExists(SD_DATA_ROOT "/eval Data/Authorized_U_data");
-    ok &= ensureDirectoryExists(SD_DATA_ROOT "/eval Data/Closed Set");
-    ok &= ensureDirectoryExists(SD_DATA_ROOT "/eval Data/Open Set");
-    return ok;
+    return ensureDirectoryExists(SD_DATA_ROOT) &&
+           ensureDirectoryExists(SD_DATA_ROOT "/Training Data") &&
+           ensureDirectoryExists(SD_DATA_ROOT "/eval Data") &&
+           ensureDirectoryExists(SD_DATA_ROOT "/eval Data/Authorized_U_data") &&
+           ensureDirectoryExists(SD_DATA_ROOT "/eval Data/Closed Set") &&
+           ensureDirectoryExists(SD_DATA_ROOT "/eval Data/Open Set");
 }
 
 /**
@@ -413,8 +590,12 @@ uint32_t findMaxAuthorizedRunInDir(const char* dirPath, const char* driverName, 
     }
 
     char prefix[96];
-    snprintf(prefix, sizeof(prefix), "driveprint_%s_Track%c_Run", driverName, track);
-    const size_t prefixLen = strlen(prefix);
+    const int prefixWritten = snprintf(prefix, sizeof(prefix), "driveprint_%s_Track%c_Run", driverName, track);
+    if (prefixWritten <= 0 || static_cast<size_t>(prefixWritten) >= sizeof(prefix)) {
+        dir.close();
+        return 0;
+    }
+    const size_t prefixLen = static_cast<size_t>(prefixWritten);
 
     bool isDir = false;
     String entryName = dir.getNextFileName(&isDir);
@@ -425,8 +606,16 @@ uint32_t findMaxAuthorizedRunInDir(const char* dirPath, const char* driverName, 
             baseName = baseName ? (baseName + 1) : rawName;
             if (strncasecmp(baseName, prefix, prefixLen) == 0 &&
                 isdigit(static_cast<unsigned char>(baseName[prefixLen]))) {
-                unsigned long parsedRun = 0;
-                if (sscanf(baseName + prefixLen, "%lu", &parsedRun) == 1 &&
+                char* endPtr = nullptr;
+                errno = 0;
+                const unsigned long parsedRun = strtoul(baseName + prefixLen, &endPtr, 10);
+                const bool validCsvTail = (endPtr != nullptr) && (
+                    (strcasecmp(endPtr, ".csv") == 0) ||
+                    (strncasecmp(endPtr, "_under5min_", 11) == 0 &&
+                     strlen(endPtr) >= 15 &&
+                     strcasecmp(endPtr + strlen(endPtr) - 4, ".csv") == 0)
+                );
+                if (errno == 0 && validCsvTail &&
                     parsedRun < UINT32_MAX &&
                     parsedRun > maxRun) {
                     maxRun = static_cast<uint32_t>(parsedRun);
@@ -446,34 +635,54 @@ uint32_t findMaxAuthorizedRunInDir(const char* dirPath, const char* driverName, 
 String buildSessionFilePath(uint32_t& outRunNumber) {
     const String targetDir = resolveTargetFolder();
     const char track = normalizedTrackChar();
+    const char* driver = safeDriverName();
 
     if (SESSION_IS_AUTHORIZED == 1) {
-        uint32_t highest = findMaxAuthorizedRunInDir(SD_DATA_ROOT "/Training Data", SESSION_DRIVER_NAME, track);
-        uint32_t highestU = findMaxAuthorizedRunInDir(SD_DATA_ROOT "/eval Data/Authorized_U_data", SESSION_DRIVER_NAME, track);
+        uint32_t highest = findMaxAuthorizedRunInDir(SD_DATA_ROOT "/Training Data", driver, track);
+        uint32_t highestU = findMaxAuthorizedRunInDir(SD_DATA_ROOT "/eval Data/Authorized_U_data", driver, track);
         if (highestU > highest) highest = highestU;
 
         outRunNumber = (highest < UINT32_MAX) ? (highest + 1) : UINT32_MAX;
         char pathBuf[192];
-        snprintf(pathBuf, sizeof(pathBuf), "%s/driveprint_%s_Track%c_Run%lu.csv",
-                 targetDir.c_str(), SESSION_DRIVER_NAME, track, static_cast<unsigned long>(outRunNumber));
-        while (SD_MMC.exists(pathBuf) && outRunNumber < UINT32_MAX) {
+        int n = snprintf(pathBuf, sizeof(pathBuf), "%s/driveprint_%s_Track%c_Run%lu.csv",
+                         targetDir.c_str(), driver, track, static_cast<unsigned long>(outRunNumber));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(pathBuf)) {
+            return String();
+        }
+        uint32_t attempts = 0;
+        while (SD_MMC.exists(pathBuf) && outRunNumber < UINT32_MAX && attempts < 10000U) {
             outRunNumber++;
-            snprintf(pathBuf, sizeof(pathBuf), "%s/driveprint_%s_Track%c_Run%lu.csv",
-                     targetDir.c_str(), SESSION_DRIVER_NAME, track, static_cast<unsigned long>(outRunNumber));
+            attempts++;
+            n = snprintf(pathBuf, sizeof(pathBuf), "%s/driveprint_%s_Track%c_Run%lu.csv",
+                         targetDir.c_str(), driver, track, static_cast<unsigned long>(outRunNumber));
+            if (n <= 0 || static_cast<size_t>(n) >= sizeof(pathBuf)) {
+                return String();
+            }
+        }
+        if (SD_MMC.exists(pathBuf)) {
+            return String();
         }
         return String(pathBuf);
     } else {
         outRunNumber = 1;
         char baseBuf[160];
-        snprintf(baseBuf, sizeof(baseBuf), "%s/driveprint_%s_Track%c",
-                 targetDir.c_str(), SESSION_DRIVER_NAME, track);
+        const int n = snprintf(baseBuf, sizeof(baseBuf), "%s/driveprint_%s_Track%c",
+                               targetDir.c_str(), driver, track);
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(baseBuf)) {
+            return String();
+        }
 
         String candidate = String(baseBuf) + ".csv";
         uint32_t suffix = 2;
-        while (SD_MMC.exists(candidate.c_str())) {
+        uint32_t attempts = 0;
+        while (SD_MMC.exists(candidate.c_str()) && suffix < UINT32_MAX && attempts < 10000U) {
             candidate = String(baseBuf) + "_" + String(suffix) + ".csv";
             outRunNumber = suffix;
             suffix++;
+            attempts++;
+        }
+        if (SD_MMC.exists(candidate.c_str())) {
+            return String();
         }
         return candidate;
     }
@@ -501,8 +710,9 @@ bool flushAndVerifyTrialFile() {
 void finalizeTrial() {
     if (!trialActive) return;
     applyFailsafe();
+    clearPs5Snapshot();
     const uint32_t elapsedSec = (millis() - trialStartMs) / 1000UL;
-    bool flushOk = true;
+    bool flushOk = false;
     if (trialFile) {
         flushOk = flushAndVerifyTrialFile();
         trialFile.close();
@@ -527,18 +737,32 @@ void finalizeTrial() {
 
 /**
  * @brief Immediately engages failsafe, safely stops an active recording early (via CROSS
- *        button or SD write error), and renames the file with an `_under5min_<MM>m<SS>s.csv` tag.
+ *        button or SD write error), verifies flush persistence on healthy cards, and
+ *        renames the file with an `_under5min_<MM>m<SS>s.csv` tag.
  */
-void cancelTrialEarly() {
+void cancelTrialEarly(bool sdError = false) {
     if (!trialActive) return;
     applyFailsafe();
+    clearPs5Snapshot();
     const uint32_t elapsedSec = (millis() - trialStartMs) / 1000UL;
+    bool flushOk = false;
     if (trialFile) {
-        trialFile.flush();
+        if (!sdError) {
+            flushOk = flushAndVerifyTrialFile();
+        }
         trialFile.close();
     }
     trialActive = false;
     expectedFileBytes = 0;
+
+    if (sdError || !flushOk) {
+        sdReady = false;
+        beepError();
+        lastSampleMs = millis();
+        Serial.printf("\n[SD] ERROR: Recording aborted after %lu s due to MicroSD write/flush failure: %s\n",
+                      static_cast<unsigned long>(elapsedSec), trialPath.c_str());
+        return;
+    }
 
     String basePath = trialPath;
     if (basePath.endsWith(".csv")) {
@@ -551,17 +775,24 @@ void cancelTrialEarly() {
     // Ensure rename target never collides on FAT32 if two trials cancel at the same duration
     String newPath = basePath + String(suffix) + ".csv";
     uint32_t dupSuffix = 2;
-    while (SD_MMC.exists(newPath.c_str())) {
+    while (SD_MMC.exists(newPath.c_str()) && dupSuffix < 10000U) {
         newPath = basePath + String(suffix) + "_" + String(dupSuffix) + ".csv";
         dupSuffix++;
     }
-    if (SD_MMC.rename(trialPath.c_str(), newPath.c_str())) {
+    const bool renamed = (!SD_MMC.exists(newPath.c_str())) &&
+                         SD_MMC.rename(trialPath.c_str(), newPath.c_str());
+    if (renamed) {
         trialPath = newPath;
     }
     beepError();
     lastSampleMs = millis();
-    Serial.printf("\n[TRIAL STOPPED EARLY] Preserved (%lu s) as: %s\n",
-                  static_cast<unsigned long>(elapsedSec), trialPath.c_str());
+    if (renamed) {
+        Serial.printf("\n[TRIAL STOPPED EARLY] Preserved (%lu s) as: %s\n",
+                      static_cast<unsigned long>(elapsedSec), trialPath.c_str());
+    } else {
+        Serial.printf("\n[TRIAL STOPPED EARLY] WARNING: Failed to rename truncated (%lu s) file; remains at: %s\n",
+                      static_cast<unsigned long>(elapsedSec), trialPath.c_str());
+    }
 }
 
 /**
@@ -571,6 +802,7 @@ void cancelTrialEarly() {
 bool startTrial() {
     if (trialActive) return false;
     applyFailsafe();
+    clearPs5Snapshot();
     if (!sdReady) {
         Serial.println("[SD] ERROR: MicroSD card not ready!");
         beepError();
@@ -578,6 +810,12 @@ bool startTrial() {
         return false;
     }
     trialPath = buildSessionFilePath(currentRunNumber);
+    if (trialPath.length() == 0) {
+        Serial.println("[SD] ERROR: Could not allocate a non-colliding CSV path!");
+        beepError();
+        lastSampleMs = millis();
+        return false;
+    }
     trialFile = SD_MMC.open(trialPath.c_str(), FILE_WRITE);
     if (!trialFile) {
         Serial.printf("[SD] ERROR: Failed to create file: %s\n", trialPath.c_str());
@@ -616,6 +854,7 @@ bool startTrial() {
     }
 
     // Play start confirmation chime BEFORE resetting hardware sample clock to avoid initial tick skew
+    clearPs5Snapshot();
     beepTrialStarted();
 
     sampleSequence = 0;
@@ -646,7 +885,7 @@ void writeSample(float timestamp_s, float throttle, float brake, float steering,
         sizeof(rowBuf),
         "%.3f,%s,%d,%c,%lu,%.4f,%.4f,%.4f,%.4f,%.4f\n",
         timestamp_s,
-        SESSION_DRIVER_NAME,
+        safeDriverName(),
         SESSION_IS_AUTHORIZED ? 1 : 0,
         normalizedTrackChar(),
         static_cast<unsigned long>(currentRunNumber),
@@ -655,7 +894,7 @@ void writeSample(float timestamp_s, float throttle, float brake, float steering,
     if (rowLen <= 0 || static_cast<size_t>(rowLen) >= sizeof(rowBuf)) {
         Serial.println("[SD] ERROR: CSV row formatting failed or truncated!");
         sdReady = false;
-        cancelTrialEarly();
+        cancelTrialEarly(true);
         return;
     }
 
@@ -668,7 +907,7 @@ void writeSample(float timestamp_s, float throttle, float brake, float steering,
                       static_cast<unsigned int>(expectedRowBytes),
                       trialPath.c_str());
         sdReady = false;
-        cancelTrialEarly();
+        cancelTrialEarly(true);
         return;
     }
 
@@ -679,10 +918,28 @@ void writeSample(float timestamp_s, float throttle, float brake, float steering,
             Serial.printf("[SD] ERROR: MicroSD flush/stat verification failed for: %s\n",
                           trialPath.c_str());
             sdReady = false;
-            cancelTrialEarly();
+            cancelTrialEarly(true);
             return;
         }
     }
+}
+
+/**
+ * @brief Detects any Core 0 Bluetooth reconnect event (including brief disconnect/reconnect
+ *        cycles completed while Core 1 was blocked during audio chimes or SD flushes) and
+ *        resets button edge trackers and post-reconnect derivative continuity cleanly.
+ */
+bool consumePs5ReconnectEvent() {
+    const uint32_t seq = g_ps5ConnectSeq.load(std::memory_order_acquire);
+    if (seq == lastSeenConnectSeq) {
+        return false;
+    }
+    lastSeenConnectSeq = seq;
+    g_alarmBuzzing.store(false, std::memory_order_relaxed);
+    previousCircle = false;
+    previousCross = false;
+    resetDerivAfterDisconnect = true;
+    return true;
 }
 
 /**
@@ -690,6 +947,7 @@ void writeSample(float timestamp_s, float throttle, float brake, float steering,
  *        drives actuators, logs 5-channel control telemetry, and auto-finalizes at 5 minutes.
  */
 void tickDataCollector20Hz() {
+    consumePs5ReconnectEvent();
     const uint32_t now = millis();
     const bool connected = ps5.isConnected();
 
@@ -700,6 +958,7 @@ void tickDataCollector20Hz() {
 
     if (!connected) {
         applyFailsafe();
+        clearPs5Snapshot();
         previousCircle = false;
         previousCross = false;
         if (trialActive) {
@@ -723,19 +982,38 @@ void tickDataCollector20Hz() {
         return;
     }
 
-    if (!g_ps5FreshPacket) {
+    const Ps5Snapshot snap = readPs5Snapshot();
+    if (!isPs5SnapshotFresh(snap)) {
         applyFailsafe();
+        if (snap.fresh) {
+            clearStalePs5Snapshot(snap.lastPacketMs);
+        }
+        previousCircle = false;
+        previousCross = false;
         if (trialActive) {
-            resetDerivAfterDisconnect = true;
             if (now - trialStartMs >= TRIAL_DURATION_MS) {
                 finalizeTrial();
+                return;
             }
+            // Keep the 20 Hz CSV timebase contiguous with neutral failsafe rows while awaiting first HID report
+            const float timestamp_s = static_cast<float>(sampleSequence) * FIXED_DT_SEC;
+            writeSample(timestamp_s, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+            if (trialActive) {
+                sampleSequence++;
+                if (sampleSequence >= TARGET_TRIAL_SAMPLES ||
+                    (millis() - trialStartMs >= TRIAL_DURATION_MS)) {
+                    finalizeTrial();
+                }
+            }
+            previousNormThrottle = 0.0f;
+            previousNormSteering = 0.0f;
+            resetDerivAfterDisconnect = true;
         }
         return;
     }
 
-    const bool circle = ps5.Circle();
-    const bool cross  = ps5.Cross();
+    const bool circle = snap.circle;
+    const bool cross  = snap.cross;
 
     if (!trialActive) {
         if (circle && !previousCircle) {
@@ -748,7 +1026,7 @@ void tickDataCollector20Hz() {
         if (cross && !previousCross) {
             previousCircle = circle;
             previousCross = cross;
-            cancelTrialEarly();
+            cancelTrialEarly(false);
             return;
         }
     }
@@ -756,7 +1034,7 @@ void tickDataCollector20Hz() {
     previousCross = cross;
 
     float normThrottle = 0.0f, normBrake = 0.0f, normSteering = 0.0f;
-    readNormalizedControls(normThrottle, normBrake, normSteering);
+    normalizeControlsFromSnapshot(snap, normThrottle, normBrake, normSteering);
     driveVehicleActuators(normThrottle, normBrake, normSteering, false);
 
     float dThrottle = 0.0f, dSteering = 0.0f;
@@ -826,7 +1104,11 @@ void setup() {
 #if !DATA_COLLECTION_MODE
     biometricGuard.begin(GUARD_CUSTOM_THRESHOLD);
     g_buzzerMutex = xSemaphoreCreateMutex();
-    xTaskCreatePinnedToCore(alarmBuzzerTask, "AlarmBuzzer", 2048, nullptr, 1, nullptr, 0);
+    if (g_buzzerMutex == nullptr) {
+        Serial.println("[SYS] ERROR: Failed to allocate buzzer mutex!");
+    } else if (xTaskCreatePinnedToCore(alarmBuzzerTask, "AlarmBuzzer", 2048, nullptr, 1, nullptr, 0) != pdPASS) {
+        Serial.println("[SYS] ERROR: Failed to start background alarm buzzer task!");
+    }
 
     Serial.println("[MODE] >>> LIVE BIOMETRIC TINYML GUARD ACTIVE <<<");
     Serial.printf("  - Authorized Owner      : %s\n", DrivePrintWeights::AUTHORIZED_DRIVER);
@@ -843,18 +1125,27 @@ void setup() {
     } else {
         sdReady = initializeSdHierarchy();
         Serial.printf("[SD] Mounted successfully (Hierarchy ready = %s)\n", sdReady ? "YES" : "NO");
+        if (!sdReady) {
+            Serial.println("[SD] ERROR: Failed to initialize /Data directory hierarchy!");
+            beepError();
+        }
     }
     Serial.println("[MODE] >>> 5-MINUTE 20 Hz SD DATA COLLECTOR ACTIVE <<<");
     Serial.printf("  - Driver: %s | Authorized: %d | Track: %c | Set: %s\n",
-                  SESSION_DRIVER_NAME, SESSION_IS_AUTHORIZED ? 1 : 0, normalizedTrackChar(), SESSION_SET_TYPE);
+                  safeDriverName(), SESSION_IS_AUTHORIZED ? 1 : 0, normalizedTrackChar(), SESSION_SET_TYPE);
     Serial.println("  - Press CIRCLE to start 5-minute recording, CROSS (X) to stop early.");
 #endif
 
     Serial.printf("[PS5] Waiting for PlayStation controller (%s)...\n", PS5_CONTROLLER_MAC);
-    g_ps5FreshPacket = false;
-    memset(&ps5.data, 0, sizeof(ps5.data));
+    if (strcmp(PS5_CONTROLLER_MAC, "00:00:00:00:00:00") == 0) {
+        Serial.println("[PS5] WARNING: Placeholder MAC configured; override PS5_CONTROLLER_MAC in LocalConfig.h.");
+    }
+    clearPs5Snapshot();
+    ps5.attachOnConnect(onPs5ConnectedEvent);
     ps5.attach(onPs5PacketEvent);
-    ps5.begin(PS5_CONTROLLER_MAC);
+    if (!ps5.begin(PS5_CONTROLLER_MAC)) {
+        Serial.println("[PS5] ERROR: Bluetooth initialization or PS5_CONTROLLER_MAC parsing failed!");
+    }
     lastSampleMs = millis();
 }
 
@@ -868,31 +1159,39 @@ void setup() {
 void loop() {
     uint32_t now = millis();
 
-    // Monitor Bluetooth controller connection transitions
+    // Monitor Bluetooth controller connection transitions and missed brief reconnects
     static bool wasConnected = false;
+    const bool reconnected = consumePs5ReconnectEvent();
     const bool currentConnected = ps5.isConnected();
     if (currentConnected && !wasConnected) {
         wasConnected = true;
         // Hold neutral failsafe until Core 0 delivers a fresh post-reconnect HID report
-        g_ps5FreshPacket = false;
+        // (avoid discarding a fresh report if onPs5ConnectedEvent already completed).
+        if (!reconnected) {
+            clearPs5Snapshot();
+        }
         applyFailsafe();
         Serial.println("\n[PS5] >>> CONTROLLER CONNECTED! <<<");
 #if !DATA_COLLECTION_MODE
-        g_alarmBuzzing = false;
+        g_alarmBuzzing.store(false, std::memory_order_relaxed);
         playToneLocked(1800, 120);
-#else
-        safeBeep(1800, 120);
-#endif
         // Refresh both `lastSampleMs` and `now` after blocking beep to prevent unsigned underflow
         lastSampleMs = millis();
         now = lastSampleMs;
+#else
+        // Avoid blocking the deterministic 20 Hz CSV timebase during an active 5-minute trial
+        if (!trialActive) {
+            safeBeep(1800, 120);
+            lastSampleMs = millis();
+            now = lastSampleMs;
+        }
+#endif
     } else if (!currentConnected && wasConnected) {
         wasConnected = false;
         // Engage motor/steering failsafe immediately BEFORE any Serial print or blocking beep
         applyFailsafe();
-        g_ps5FreshPacket = false;
-        memset(&ps5.data, 0, sizeof(ps5.data));
-        g_alarmBuzzing = false;
+        clearPs5Snapshot();
+        g_alarmBuzzing.store(false, std::memory_order_relaxed);
 #if !DATA_COLLECTION_MODE
         // Immediately reset guard state and button edge tracker so reconnect starts cleanly
         biometricGuard.reset();
@@ -907,12 +1206,17 @@ void loop() {
         Serial.println("\n[PS5] >>> CONTROLLER DISCONNECTED! Failsafe Active. <<<");
 #if !DATA_COLLECTION_MODE
         playToneLocked(600, 180);
-#else
-        safeBeep(600, 180);
-#endif
         // Refresh both `lastSampleMs` and `now` after blocking beep to prevent unsigned underflow
         lastSampleMs = millis();
         now = lastSampleMs;
+#else
+        // Avoid blocking the deterministic 20 Hz CSV timebase during an active 5-minute trial
+        if (!trialActive) {
+            safeBeep(600, 180);
+            lastSampleMs = millis();
+            now = lastSampleMs;
+        }
+#endif
     }
 
 #if DATA_COLLECTION_MODE
@@ -922,14 +1226,14 @@ void loop() {
         lastStatusMs = now;
         const uint32_t elapsedSec = (now - trialStartMs) / 1000UL;
         Serial.printf("[REC ACTIVE] %s | Track %c (%s) | %lu / 300 s | Samples: %lu / %lu\n",
-                      SESSION_DRIVER_NAME, normalizedTrackChar(), SESSION_SET_TYPE,
+                      safeDriverName(), normalizedTrackChar(), SESSION_SET_TYPE,
                       static_cast<unsigned long>(elapsedSec),
                       static_cast<unsigned long>(sampleSequence),
                       static_cast<unsigned long>(TARGET_TRIAL_SAMPLES));
     } else if (!trialActive && currentConnected && (now - lastStatusMs >= 3000UL)) {
         lastStatusMs = now;
         Serial.printf("[COLLECTOR STANDBY] Ready (%s, Track %c, %s) — Press CIRCLE on PS5 to start 5-min recording!\n",
-                      SESSION_DRIVER_NAME, normalizedTrackChar(), SESSION_SET_TYPE);
+                      safeDriverName(), normalizedTrackChar(), SESSION_SET_TYPE);
     }
 #endif
 
@@ -946,8 +1250,25 @@ void loop() {
 #endif
     }
 
-    if (!currentConnected || !g_ps5FreshPacket) {
+    const bool liveConnected = ps5.isConnected();
+    const Ps5Snapshot loopSnap = readPs5Snapshot();
+    if (!liveConnected || !isPs5SnapshotFresh(loopSnap)) {
         applyFailsafe();
+        if (!liveConnected) {
+            clearPs5Snapshot();
+        } else if (loopSnap.fresh) {
+            clearStalePs5Snapshot(loopSnap.lastPacketMs);
+        }
+#if !DATA_COLLECTION_MODE
+        g_alarmBuzzing.store(false, std::memory_order_relaxed);
+        biometricGuard.reset();
+        hasPreviousSample = false;
+        previousTriangle = false;
+#else
+        previousCircle = false;
+        previousCross = false;
+        resetDerivAfterDisconnect = true;
+#endif
     }
 
     delay(1);

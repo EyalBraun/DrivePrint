@@ -13,7 +13,8 @@
  *  - Rolling probability smoothing and consecutive-window alarm trigger with hysteresis.
  */
 
-#include <math.h>
+#include <cmath>
+#include <stddef.h>
 #include <stdint.h>
 #include <algorithm>
 #include "Config.h"
@@ -22,6 +23,22 @@
 // Compile-time invariants ensuring exported weights match embedded feature extraction
 static_assert(DrivePrintWeights::INPUT_DIM == 16,
               "DrivePrintWeights::INPUT_DIM must equal 16 behavioral control features.");
+static_assert(DrivePrintWeights::HIDDEN1_DIM > 0 && DrivePrintWeights::HIDDEN2_DIM > 0,
+              "MLP hidden layer dimensions must be strictly positive.");
+static_assert(DrivePrintWeights::CALIBRATED_THRESHOLD > 0.0f &&
+              DrivePrintWeights::CALIBRATED_THRESHOLD < 1.0f,
+              "CALIBRATED_THRESHOLD must lie strictly inside (0.0f, 1.0f).");
+static_assert(sizeof(DrivePrintWeights::SCALER_MEAN) / sizeof(float) == DrivePrintWeights::INPUT_DIM &&
+              sizeof(DrivePrintWeights::SCALER_SCALE) / sizeof(float) == DrivePrintWeights::INPUT_DIM &&
+              sizeof(DrivePrintWeights::WEIGHTS_L1) / sizeof(float) ==
+                  static_cast<size_t>(DrivePrintWeights::INPUT_DIM) * DrivePrintWeights::HIDDEN1_DIM &&
+              sizeof(DrivePrintWeights::BIASES_L1) / sizeof(float) == DrivePrintWeights::HIDDEN1_DIM &&
+              sizeof(DrivePrintWeights::WEIGHTS_L2) / sizeof(float) ==
+                  static_cast<size_t>(DrivePrintWeights::HIDDEN1_DIM) * DrivePrintWeights::HIDDEN2_DIM &&
+              sizeof(DrivePrintWeights::BIASES_L2) / sizeof(float) == DrivePrintWeights::HIDDEN2_DIM &&
+              sizeof(DrivePrintWeights::WEIGHTS_OUT) / sizeof(float) == DrivePrintWeights::HIDDEN2_DIM &&
+              sizeof(DrivePrintWeights::BIASES_OUT) / sizeof(float) == 1U,
+              "Exported weight/bias array sizes must match declared layer dimensions.");
 static_assert(GUARD_ALARM_CONSECUTIVE_WINDOWS >= 1U,
               "GUARD_ALARM_CONSECUTIVE_WINDOWS must be at least 1.");
 
@@ -91,8 +108,8 @@ public:
     GuardEvaluationResult pushSample(float throttle, float brake, float steering,
                                      float dThrottle, float dSteering) {
         // Reject non-finite telemetry to prevent NaN corruption and std::sort UB
-        if (!isfinite(throttle) || !isfinite(brake) || !isfinite(steering) ||
-            !isfinite(dThrottle) || !isfinite(dSteering)) {
+        if (!std::isfinite(throttle) || !std::isfinite(brake) || !std::isfinite(steering) ||
+            !std::isfinite(dThrottle) || !std::isfinite(dSteering)) {
             return {false, currentState_, lastRawProb_, lastSmoothProb_, unauthStreak_};
         }
 
@@ -178,14 +195,16 @@ public:
 
         // 5. Consecutive-window alarm decision with clamped unlock hysteresis (+0.10, max 0.95)
         const float activeThreshold = (unauthStreak_ >= GUARD_ALARM_CONSECUTIVE_WINDOWS)
-            ? fminf(threshold_ + 0.10f, 0.95f)
+            ? fmaxf(threshold_, fminf(threshold_ + 0.10f, 0.95f))
             : threshold_;
 
         if (smoothProb >= activeThreshold) {
             unauthStreak_ = 0;
             currentState_ = GuardState::AUTHORIZED;
         } else {
-            unauthStreak_++;
+            if (unauthStreak_ < UINT32_MAX) {
+                unauthStreak_++;
+            }
             if (unauthStreak_ >= GUARD_ALARM_CONSECUTIVE_WINDOWS) {
                 currentState_ = GuardState::ALARM;
             } else {
@@ -259,7 +278,8 @@ private:
             absSt[i]  = fabsf(st[i]);
             absDth[i] = fabsf(dth[i]);
 
-            if (i < kWindowSize - 1 && (dst[i] * dst[i + 1] < 0.0f)) {
+            if (i < kWindowSize - 1 &&
+                ((dst[i] > 0.0f && dst[i + 1] < 0.0f) || (dst[i] < 0.0f && dst[i + 1] > 0.0f))) {
                 reversals++;
             }
             if (th[i] > 0.85f) {
@@ -315,12 +335,18 @@ private:
     static float forwardPassMLP(const float* rawFeats) {
         using namespace DrivePrintWeights;
 
-        // StandardScaler feature normalization with zero-scale protection
+        // StandardScaler feature normalization with zero-scale and non-finite protection
         float x[INPUT_DIM];
         for (int i = 0; i < INPUT_DIM; i++) {
+            if (!std::isfinite(rawFeats[i])) {
+                return 0.0f;
+            }
             x[i] = (SCALER_SCALE[i] != 0.0f)
                 ? ((rawFeats[i] - SCALER_MEAN[i]) / SCALER_SCALE[i])
                 : 0.0f;
+            if (!std::isfinite(x[i])) {
+                return 0.0f;
+            }
         }
 
         // Hidden Layer 1: ReLU(x * WEIGHTS_L1 + BIASES_L1)
@@ -329,6 +355,9 @@ private:
             float acc = BIASES_L1[j];
             for (int i = 0; i < INPUT_DIM; i++) {
                 acc += x[i] * WEIGHTS_L1[i * HIDDEN1_DIM + j];
+            }
+            if (!std::isfinite(acc)) {
+                return 0.0f;
             }
             h1[j] = (acc > 0.0f) ? acc : 0.0f;
         }
@@ -340,6 +369,9 @@ private:
             for (int i = 0; i < HIDDEN1_DIM; i++) {
                 acc += h1[i] * WEIGHTS_L2[i * HIDDEN2_DIM + j];
             }
+            if (!std::isfinite(acc)) {
+                return 0.0f;
+            }
             h2[j] = (acc > 0.0f) ? acc : 0.0f;
         }
 
@@ -347,6 +379,9 @@ private:
         float logit = BIASES_OUT[0];
         for (int i = 0; i < HIDDEN2_DIM; i++) {
             logit += h2[i] * WEIGHTS_OUT[i];
+        }
+        if (!std::isfinite(logit)) {
+            return 0.0f;
         }
         const float clampedLogit = fminf(fmaxf(logit, -40.0f), 40.0f);
         return 1.0f / (1.0f + expf(-clampedLogit));

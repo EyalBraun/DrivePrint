@@ -12,13 +12,13 @@ Supports two live operating modes:
 
 import os
 import sys
-import glob
 import time
 import errno
 import socket
 import struct
 import threading
 import argparse
+import importlib.util
 from collections import deque
 import joblib
 import numpy as np
@@ -55,6 +55,7 @@ STRIDE_SECONDS = 0.5
 WINDOW_SIZE = int(WINDOW_SECONDS * SAMPLING_RATE_HZ)    # 40 samples (2.0 seconds)
 STRIDE_SIZE = int(STRIDE_SECONDS * SAMPLING_RATE_HZ)    # 10 samples (0.5 seconds)
 ALARM_CONSECUTIVE_WINDOWS = 8                           # 8 consecutive strides (4.0 s) to confirm impostor
+MAX_UDP_DRAIN_PACKETS = 256                             # Cap per-tick UDP drain loop against flood livelock
 
 # Supported Forza "Data Out" Dash packet lengths:
 #   - 311 B: Forza Motorsport 7 Dash
@@ -76,6 +77,15 @@ _TRANSIENT_UDP_ERRNOS = frozenset(
 _TRANSIENT_UDP_WINERRORS = frozenset((10040, 10054))  # WSAEMSGSIZE, WSAECONNRESET
 
 
+_BEEP_LOCK = threading.Lock()
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def _is_finite_float32(val: float) -> bool:
+    """Returns True if `val` is finite and representable in IEEE 754 float32 without overflow."""
+    return bool(np.isfinite(val) and abs(val) <= _FLOAT32_MAX)
+
+
 def _is_transient_udp_error(exc: OSError) -> bool:
     """Returns True for transient UDP socket errors (WSAECONNRESET / WSAEMSGSIZE)."""
     if isinstance(exc, ConnectionResetError):
@@ -91,60 +101,68 @@ def extract_single_window_features(win_array: np.ndarray) -> np.ndarray:
     (40, 5) window of [throttle, brake, steering, d_throttle, d_steering].
     Feature order is 100% identical to sim/train_model.py and firmware/include/DrivePrintTinyML.h.
     """
-    th = win_array[:, 0]
-    br = win_array[:, 1]
-    st = win_array[:, 2]
-    d_th = win_array[:, 3]
-    d_st = win_array[:, 4]
+    win64 = np.asarray(win_array, dtype=np.float64)
+    th = win64[:, 0]
+    br = win64[:, 1]
+    st = win64[:, 2]
+    d_th = win64[:, 3]
+    d_st = win64[:, 4]
 
     feat_vec = [
-        np.mean(np.abs(d_st)),                              # 1. Mean absolute steering correction rate
-        np.std(d_st),                                       # 2. Standard deviation of steering rate
-        np.max(np.abs(d_st)),                               # 3. Peak steering correction rate in window
-        np.sum((d_st[:-1] * d_st[1:]) < 0),                 # 4. Steering direction reversal count
-        np.mean(np.abs(st)),                                # 5. Mean absolute steering magnitude
-        np.std(st),                                         # 6. Steering angle standard deviation
-        np.mean(th),                                        # 7. Mean throttle position
-        np.std(th),                                         # 8. Throttle modulation standard deviation
-        np.mean(np.abs(d_th)),                              # 9. Mean absolute throttle transition rate
-        np.std(d_th),                                       # 10. Standard deviation of throttle rate
-        np.mean(br),                                        # 11. Mean brake pressure
-        np.std(br),                                         # 12. Brake modulation standard deviation
-        float(np.mean(th > 0.85)),                          # 13. Full-throttle engagement ratio
-        float(np.mean((th < 0.05) & (br < 0.05))),          # 14. Zero-pedal coasting ratio
-        float(np.mean(br > 0.10)),                          # 15. Active braking engagement ratio
-        float(np.percentile(np.abs(d_st), 90)),             # 16. 90th-percentile steering rate sharpness
+        np.mean(np.abs(d_st)),                                                      # 1. Mean absolute steering correction rate
+        np.std(d_st),                                                               # 2. Standard deviation of steering rate
+        np.max(np.abs(d_st)),                                                       # 3. Peak steering correction rate in window
+        np.sum(((d_st[:-1] > 0) & (d_st[1:] < 0)) | ((d_st[:-1] < 0) & (d_st[1:] > 0))),  # 4. Steering direction reversal count
+        np.mean(np.abs(st)),                                                        # 5. Mean absolute steering magnitude
+        np.std(st),                                                                 # 6. Steering angle standard deviation
+        np.mean(th),                                                                # 7. Mean throttle position
+        np.std(th),                                                                 # 8. Throttle modulation standard deviation
+        np.mean(np.abs(d_th)),                                                      # 9. Mean absolute throttle transition rate
+        np.std(d_th),                                                               # 10. Standard deviation of throttle rate
+        np.mean(br),                                                                # 11. Mean brake pressure
+        np.std(br),                                                                 # 12. Brake modulation standard deviation
+        float(np.mean(th > 0.85)),                                                  # 13. Full-throttle engagement ratio
+        float(np.mean((th < 0.05) & (br < 0.05))),                                  # 14. Zero-pedal coasting ratio
+        float(np.mean(br > 0.10)),                                                  # 15. Active braking engagement ratio
+        float(np.percentile(np.abs(d_st), 90)),                                     # 16. 90th-percentile steering rate sharpness
     ]
     return np.array([feat_vec], dtype=np.float32)
 
 
-def load_or_train_model():
+def load_or_train_model(model_path=None):
     """
-    Loads the serialized Neural Network + StandardScaler bundle from 'driveprint_live_model.pkl'.
-    If the bundle has not been generated yet, automatically invokes train_model.main().
+    Loads the serialized Neural Network + StandardScaler bundle from `model_path`
+    (or the canonical `sim/driveprint_live_model.pkl` beside this script, never
+    from an arbitrary CWD). If the default bundle is absent, invokes train_model.main().
     """
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.path.join(script_dir, "driveprint_live_model.pkl"),
-        os.path.join("sim", "driveprint_live_model.pkl"),
-        "driveprint_live_model.pkl",
-    ]
-    for path in candidates:
-        if os.path.isfile(path):
-            print(f"[*] Loading trained model bundle from: {path}")
-            return joblib.load(path)
+    if model_path is not None:
+        resolved = os.path.abspath(model_path)
+        if not os.path.isfile(resolved):
+            raise FileNotFoundError(f"Model bundle not found at '{resolved}'.")
+        print(f"[*] Loading trained model bundle from: {resolved}")
+        return joblib.load(resolved)
+
+    canonical_path = os.path.join(script_dir, "driveprint_live_model.pkl")
+    if os.path.isfile(canonical_path):
+        print(f"[*] Loading trained model bundle from: {canonical_path}")
+        return joblib.load(canonical_path)
 
     print("[!] Model bundle 'driveprint_live_model.pkl' not found. Training now via train_model.py...")
-    if script_dir not in sys.path:
-        sys.path.insert(0, script_dir)
-    import train_model
-    train_model.main()
+    train_script_path = os.path.join(script_dir, "train_model.py")
+    if not os.path.isfile(train_script_path):
+        raise FileNotFoundError(f"Canonical training script not found at '{train_script_path}'.")
+    spec = importlib.util.spec_from_file_location("_driveprint_canonical_train_model", train_script_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load training script spec from '{train_script_path}'.")
+    train_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(train_mod)
+    train_mod.main()
 
-    for path in candidates:
-        if os.path.isfile(path):
-            return joblib.load(path)
+    if os.path.isfile(canonical_path):
+        return joblib.load(canonical_path)
 
-    raise FileNotFoundError("Could not find or generate 'driveprint_live_model.pkl'.")
+    raise FileNotFoundError(f"Could not find or generate '{canonical_path}'.")
 
 
 def parse_forza_udp_packet(data: bytes):
@@ -191,9 +209,11 @@ def parse_forza_udp_packet(data: bytes):
 def trigger_alarm_beep(async_beep=True):
     """
     Emits a short non-blocking audible alert on Windows once per alarm cycle (every 8 strides)
-    when an unauthorized driver is confirmed.
+    when an unauthorized driver is confirmed, dropping overlapping requests while a tone plays.
     """
     if not HAS_WINSOUND:
+        return
+    if not _BEEP_LOCK.acquire(blocking=False):
         return
 
     def _beep():
@@ -202,9 +222,14 @@ def trigger_alarm_beep(async_beep=True):
             winsound.Beep(950, 200)
         except Exception:
             pass
+        finally:
+            _BEEP_LOCK.release()
 
     if async_beep:
-        threading.Thread(target=_beep, daemon=True).start()
+        try:
+            threading.Thread(target=_beep, daemon=True).start()
+        except Exception:
+            _BEEP_LOCK.release()
     else:
         _beep()
 
@@ -339,21 +364,52 @@ class DrivePrintLiveEngine:
       - Requires 8 consecutive unauthorized evaluations (4.0s) with unlock hysteresis
         before triggering the alarm
     """
-    def __init__(self, bundle, use_gui=True, custom_threshold=None):
+    def __init__(self, bundle, use_gui=True, custom_threshold=None, enable_sound=True):
         """Initializes the MLP classifier, StandardScaler, sliding buffers, and optional HUD."""
+        if not isinstance(bundle, dict) or "nn_model" not in bundle or "scaler" not in bundle:
+            raise ValueError("Model bundle must be a dict containing 'nn_model' and 'scaler'.")
         self.nn_model = bundle["nn_model"]
         self.active_model = self.nn_model
         self.scaler = bundle["scaler"]
+        if not callable(getattr(self.active_model, "predict_proba", None)) or not callable(getattr(self.scaler, "transform", None)):
+            raise ValueError(
+                "Model bundle must provide a model with callable 'predict_proba' and a scaler with callable 'transform'."
+            )
         self.auth_driver = bundle.get("authorized_driver", "Owner")
+        self.enable_sound = bool(enable_sound)
+
+        raw_classes = getattr(self.active_model, "classes_", None)
+        if raw_classes is None:
+            raise ValueError("Trained model is missing 'classes_' attribute.")
+        try:
+            classes = list(raw_classes)
+        except TypeError as exc:
+            raise ValueError(f"Trained model 'classes_' must be iterable; got {raw_classes!r}.") from exc
+        if 1 not in classes:
+            raise ValueError(f"Trained model does not contain authorized class label 1; got {classes}.")
+        self._class1_idx = classes.index(1)
 
         # Load calibrated threshold from training bundle unless overridden via CLI
-        default_th = float(bundle.get("threshold_nn", 0.50))
         if custom_threshold is not None:
-            th_val = float(custom_threshold)
-            if not (0.0 < th_val < 1.0):
-                raise ValueError(f"Custom threshold must lie strictly inside (0, 1); got {custom_threshold}.")
+            if isinstance(custom_threshold, (bool, np.bool_)):
+                raise ValueError(f"Custom threshold must lie strictly inside (0, 1); got {custom_threshold!r}.")
+            try:
+                th_val = float(custom_threshold)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Custom threshold must lie strictly inside (0, 1); got {custom_threshold!r}.") from exc
+            if not (np.isfinite(th_val) and 0.0 < th_val < 1.0):
+                raise ValueError(f"Custom threshold must lie strictly inside (0, 1); got {custom_threshold!r}.")
             self.threshold = th_val
         else:
+            raw_default_th = bundle.get("threshold_nn", 0.50)
+            if isinstance(raw_default_th, (bool, np.bool_)) or raw_default_th is None:
+                raise ValueError(f"Bundle threshold_nn must lie strictly inside (0, 1); got {raw_default_th!r}.")
+            try:
+                default_th = float(raw_default_th)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Bundle threshold_nn must lie strictly inside (0, 1); got {raw_default_th!r}.") from exc
+            if not (np.isfinite(default_th) and 0.0 < default_th < 1.0):
+                raise ValueError(f"Bundle threshold_nn must lie strictly inside (0, 1); got {raw_default_th!r}.")
             self.threshold = default_th
 
         self.buffer = deque(maxlen=WINDOW_SIZE)
@@ -392,13 +448,17 @@ class DrivePrintLiveEngine:
             steering = float(steering)
             d_th_val = None if d_th is None else float(d_th)
             d_st_val = None if d_st is None else float(d_st)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
-        if not (np.isfinite(throttle) and np.isfinite(brake) and np.isfinite(steering)):
+        if not (
+            _is_finite_float32(throttle)
+            and _is_finite_float32(brake)
+            and _is_finite_float32(steering)
+        ):
             return None
-        if (d_th_val is not None and not np.isfinite(d_th_val)) or (
-            d_st_val is not None and not np.isfinite(d_st_val)
+        if (d_th_val is not None and not _is_finite_float32(d_th_val)) or (
+            d_st_val is not None and not _is_finite_float32(d_st_val)
         ):
             return None
 
@@ -409,7 +469,7 @@ class DrivePrintLiveEngine:
             d_throttle = (throttle - self.prev_th) / DT if d_th_val is None else d_th_val
             d_steering = (steering - self.prev_st) / DT if d_st_val is None else d_st_val
 
-        if not (np.isfinite(d_throttle) and np.isfinite(d_steering)):
+        if not (_is_finite_float32(d_throttle) and _is_finite_float32(d_steering)):
             return None
 
         self.has_prev = True
@@ -448,18 +508,30 @@ class DrivePrintLiveEngine:
                 return state, 0.5, 0
 
             feats = extract_single_window_features(win_arr)
-            feats_scaled = self.scaler.transform(feats)
+            if not np.all(np.isfinite(feats)):
+                if self.hud:
+                    self.hud.pump_events()
+                return None
+            with np.errstate(over="ignore", invalid="ignore"):
+                feats_scaled = self.scaler.transform(feats)
+            if not np.all(np.isfinite(feats_scaled)):
+                if self.hud:
+                    self.hud.pump_events()
+                return None
 
             # Compute posterior probability of the Authorized owner (class 1)
-            class_idx = list(self.active_model.classes_).index(1)
-            raw_prob = float(self.active_model.predict_proba(feats_scaled)[0, class_idx])
+            raw_prob = float(self.active_model.predict_proba(feats_scaled)[0, self._class1_idx])
+            if not np.isfinite(raw_prob):
+                if self.hud:
+                    self.hud.pump_events()
+                return None
 
             self.prob_history.append(raw_prob)
             smooth_prob = float(np.mean(self.prob_history))
 
             # Consecutive-window alarm streak with clamped unlock hysteresis (+0.10, max 0.95)
             unlock_th = (
-                min(self.threshold + 0.10, 0.95)
+                max(self.threshold, min(self.threshold + 0.10, 0.95))
                 if self.unauth_counter >= ALARM_CONSECUTIVE_WINDOWS
                 else self.threshold
             )
@@ -478,7 +550,7 @@ class DrivePrintLiveEngine:
                 self.hud.update_view(state)
 
             # Trigger audible alert once every 8 consecutive unauthorized strides
-            if state == "ALARM" and (self.unauth_counter % ALARM_CONSECUTIVE_WINDOWS == 0):
+            if self.enable_sound and state == "ALARM" and (self.unauth_counter % ALARM_CONSECUTIVE_WINDOWS == 0):
                 trigger_alarm_beep(async_beep=True)
 
             return state, smooth_prob, self.unauth_counter
@@ -525,8 +597,9 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
     drains queued OS datagrams to eliminate latency, and feeds phase-locked 20 Hz
     samples into DrivePrintLiveEngine.
     """
-    if not (1 <= int(port) <= 65535):
-        raise ValueError(f"UDP port must be between 1 and 65535; got {port}.")
+    if isinstance(port, (bool, np.bool_)) or not isinstance(port, (int, np.integer)) or not (1 <= int(port) <= 65535):
+        raise ValueError(f"UDP port must be an integer between 1 and 65535; got {port!r}.")
+    port = int(port)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -540,35 +613,36 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
     except Exception:
         sock.close()
         raise
-    sock.settimeout(0.5)
+    udp_idle_timeout_sec = 1.5
+    hud_pump_interval_sec = 0.05
+    time_eps = 1e-6
+    sock.settimeout(hud_pump_interval_sec)
 
     print("=" * 92)
     print(f"=== DrivePrint Live Forza UDP Guard Listening on {ip}:{port} (Sampling @ 20 Hz) ===")
     print(f"=== Make sure Forza 'Data Out' is ON -> IP: {ip}, Port: {port:<18} ===")
     print("=" * 92)
 
-    udp_idle_timeout_sec = 1.5
-    hud_pump_interval_sec = 0.05
-
     next_sample_time = time.perf_counter()
     last_valid_pkt_time = next_sample_time
     last_hud_pump_time = next_sample_time
+    last_sample_time = None
     connected_announced = False
-    silent_timeouts = 0
     paused_idle = False
 
     def _handle_idle_or_pump(now_ts: float, idle_elapsed: bool, force_pump: bool = False):
-        nonlocal paused_idle, last_hud_pump_time
+        nonlocal paused_idle, last_hud_pump_time, last_sample_time
         if idle_elapsed:
             if not paused_idle:
                 engine.reset_idle()
                 engine.print_terminal_status("IDLE")
                 paused_idle = True
+                last_sample_time = None
                 last_hud_pump_time = now_ts
-            elif engine.hud and (force_pump or (now_ts - last_hud_pump_time) >= hud_pump_interval_sec):
+            elif engine.hud and (force_pump or (now_ts - last_hud_pump_time) >= hud_pump_interval_sec - time_eps):
                 engine.hud.pump_events()
                 last_hud_pump_time = now_ts
-        elif engine.hud and (force_pump or (now_ts - last_hud_pump_time) >= hud_pump_interval_sec):
+        elif engine.hud and (force_pump or (now_ts - last_hud_pump_time) >= hud_pump_interval_sec - time_eps):
             engine.hud.pump_events()
             last_hud_pump_time = now_ts
 
@@ -578,11 +652,10 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
                 data, _ = sock.recvfrom(4096)
             except socket.timeout:
                 now = time.perf_counter()
-                silent_timeouts += 1
-                # After 1.5 s (3 x 0.5 s) without valid packets, clear stale guard buffers cleanly
+                # After 1.5 s without valid packets, clear stale guard buffers cleanly while pumping HUD @ 20 Hz
                 _handle_idle_or_pump(
                     now,
-                    idle_elapsed=(silent_timeouts >= 3 or (now - last_valid_pkt_time) >= udp_idle_timeout_sec),
+                    idle_elapsed=((now - last_valid_pkt_time) >= udp_idle_timeout_sec - time_eps),
                     force_pump=True,
                 )
                 continue
@@ -591,8 +664,9 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
                     now = time.perf_counter()
                     _handle_idle_or_pump(
                         now,
-                        idle_elapsed=((now - last_valid_pkt_time) >= udp_idle_timeout_sec),
+                        idle_elapsed=((now - last_valid_pkt_time) >= udp_idle_timeout_sec - time_eps),
                     )
+                    time.sleep(0.005)
                     continue
                 raise
 
@@ -600,21 +674,23 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
             if len(data) not in VALID_FORZA_SIZES:
                 _handle_idle_or_pump(
                     now,
-                    idle_elapsed=((now - last_valid_pkt_time) >= udp_idle_timeout_sec),
+                    idle_elapsed=((now - last_valid_pkt_time) >= udp_idle_timeout_sec - time_eps),
                 )
                 continue
 
-            # Clear derivative history after a transient 0.5-1.49 s gap to prevent fake derivative spikes
-            if silent_timeouts > 0 or (now - last_valid_pkt_time) >= 0.5:
+            # Reset stale buffers if >= 1.5 s elapsed since the previous valid packet (e.g., HUD drag stall)
+            pkt_gap = now - last_valid_pkt_time
+            if pkt_gap >= udp_idle_timeout_sec - time_eps:
+                _handle_idle_or_pump(now, idle_elapsed=True)
+            elif pkt_gap >= 3 * DT - time_eps:
                 engine.has_prev = False
-            silent_timeouts = 0
             last_valid_pkt_time = now
 
-            # Drain socket buffer, retaining only the freshest valid Forza telemetry frame
+            # Drain socket buffer (bounded against flood livelock), retaining only the freshest valid frame
             latest_data = data
             sock.setblocking(False)
             try:
-                while True:
+                for _ in range(MAX_UDP_DRAIN_PACKETS):
                     try:
                         pkt, _ = sock.recvfrom(4096)
                         if len(pkt) in VALID_FORZA_SIZES:
@@ -626,7 +702,7 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
                             break
                         raise
             finally:
-                sock.settimeout(0.5)
+                sock.settimeout(hud_pump_interval_sec)
 
             if not connected_announced:
                 connected_announced = True
@@ -636,26 +712,27 @@ def run_live_forza_udp(engine: DrivePrintLiveEngine, ip: str, port: int):
                 )
 
             now = time.perf_counter()
-            if now < next_sample_time:
+            is_race_on, th, br, st = parse_forza_udp_packet(latest_data)
+            if not is_race_on:
+                # Reset cleanly on game pause immediately (even if arriving before next 20 Hz tick)
+                # and throttle HUD pumping across 60 Hz menu packet streams.
+                _handle_idle_or_pump(now, idle_elapsed=True)
+                continue
+
+            if now + time_eps < next_sample_time:
                 continue
 
             # Maintain drift-free 20 Hz sampling cadence without back-to-back double-ticks
             next_sample_time += DT
-            if next_sample_time <= now:
+            if next_sample_time <= now + time_eps:
                 next_sample_time = now + DT
 
-            is_race_on, th, br, st = parse_forza_udp_packet(latest_data)
-            if not is_race_on:
-                # Reset cleanly on game pause instead of feeding zero controls and fake derivative cliffs
-                if not paused_idle:
-                    engine.reset_idle()
-                    engine.print_terminal_status("IDLE")
-                    paused_idle = True
-                elif engine.hud:
-                    engine.hud.pump_events()
-                continue
-
+            # Clear derivative history across any >= 150 ms gap between pushed 20 Hz samples
+            if last_sample_time is not None and (now - last_sample_time) >= 3 * DT - time_eps:
+                engine.has_prev = False
             paused_idle = False
+            last_sample_time = now
+            last_hud_pump_time = now
             engine.push_sample(th, br, st)
 
     except KeyboardInterrupt:
@@ -669,8 +746,9 @@ def _prepare_demo_dataframe(csv_path: str) -> pd.DataFrame:
     Loads a recorded CSV session for demo playback, ensuring clean numeric values
     and computing first-order derivatives if absent.
     """
-    df = pd.read_csv(csv_path)
-    df.columns = [c.strip() for c in df.columns]
+    df = pd.read_csv(csv_path, encoding="utf-8-sig")
+    df.columns = [str(c).strip() for c in df.columns]
+    df = df.loc[:, ~df.columns.duplicated()].copy()
     req_cols = ["throttle", "brake", "steering"]
     missing_cols = [c for c in req_cols if c not in df.columns]
     if missing_cols:
@@ -689,7 +767,11 @@ def _prepare_demo_dataframe(csv_path: str) -> pd.DataFrame:
         df = df.dropna(subset=req_cols).reset_index(drop=True)
 
     if "d_throttle" not in df.columns:
-        df["d_throttle"] = (df["throttle"].diff() * SAMPLING_RATE_HZ).fillna(0.0)
+        df["d_throttle"] = (
+            (df["throttle"].diff() * SAMPLING_RATE_HZ)
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0.0)
+        )
     else:
         df["d_throttle"] = (
             pd.to_numeric(df["d_throttle"], errors="coerce")
@@ -698,7 +780,11 @@ def _prepare_demo_dataframe(csv_path: str) -> pd.DataFrame:
         )
 
     if "d_steering" not in df.columns:
-        df["d_steering"] = (df["steering"].diff() * SAMPLING_RATE_HZ).fillna(0.0)
+        df["d_steering"] = (
+            (df["steering"].diff() * SAMPLING_RATE_HZ)
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0.0)
+        )
     else:
         df["d_steering"] = (
             pd.to_numeric(df["d_steering"], errors="coerce")
@@ -709,36 +795,70 @@ def _prepare_demo_dataframe(csv_path: str) -> pd.DataFrame:
     return df
 
 
+def _is_idle_segment(arr: np.ndarray) -> bool:
+    """Returns True if all control channels across `arr` remain below idle thresholds."""
+    return bool(
+        np.max(arr[:, 0]) < 0.02
+        and np.max(arr[:, 1]) < 0.02
+        and np.max(np.abs(arr[:, 2])) < 0.03
+        and np.max(np.abs(arr[:, 4])) < 0.05
+    )
+
+
 def _select_first_active_slice(df: pd.DataFrame, n_samples: int) -> pd.DataFrame:
     """
     Selects the first contiguous active driving segment of length `n_samples`
     using control-only idle filtering (strictly model-free, zero cherry-picking).
     """
-    if n_samples <= 0:
-        raise ValueError(f"n_samples must be a positive integer; got {n_samples}.")
+    if isinstance(n_samples, (bool, np.bool_)) or not isinstance(n_samples, (int, np.integer)) or int(n_samples) <= 0:
+        raise ValueError(f"n_samples must be a positive integer; got {n_samples!r}.")
+    n_samples = int(n_samples)
 
     total_rows = len(df)
-    if total_rows <= n_samples or total_rows < WINDOW_SIZE:
-        return df.iloc[: min(total_rows, n_samples)]
+    if total_rows <= n_samples:
+        return df.iloc[:total_rows]
 
-    vals = df[["throttle", "brake", "steering", "d_throttle", "d_steering"]].values
+    vals = df[["throttle", "brake", "steering", "d_throttle", "d_steering"]].to_numpy(dtype=np.float64)
+    if n_samples < WINDOW_SIZE:
+        for start in range(0, total_rows - n_samples + 1, STRIDE_SIZE):
+            seg = vals[start : start + n_samples]
+            with np.errstate(over="ignore", invalid="ignore"):
+                seg_ok = np.all(np.isfinite(seg)) and np.all(np.isfinite(seg.astype(np.float32)))
+            if seg_ok and not _is_idle_segment(seg):
+                return df.iloc[start : start + n_samples]
+        return df.iloc[:n_samples]
+
+    if total_rows < WINDOW_SIZE:
+        return df.iloc[:n_samples]
+
     for start in range(0, total_rows - n_samples + 1, STRIDE_SIZE):
         seg = vals[start : start + n_samples]
-        has_idle = False
-        for w0 in range(0, n_samples - WINDOW_SIZE + 1, STRIDE_SIZE):
-            w = seg[w0 : w0 + WINDOW_SIZE]
-            if (
-                np.max(w[:, 0]) < 0.02
-                and np.max(w[:, 1]) < 0.02
-                and np.max(np.abs(w[:, 2])) < 0.03
-                and np.max(np.abs(w[:, 4])) < 0.05
-            ):
-                has_idle = True
-                break
+        with np.errstate(over="ignore", invalid="ignore"):
+            seg_ok = np.all(np.isfinite(seg)) and np.all(np.isfinite(seg.astype(np.float32)))
+        if not seg_ok:
+            continue
+        has_idle = any(
+            _is_idle_segment(seg[w0 : w0 + WINDOW_SIZE])
+            for w0 in range(0, n_samples - WINDOW_SIZE + 1, STRIDE_SIZE)
+        )
         if not has_idle:
             return df.iloc[start : start + n_samples]
 
     return df.iloc[:n_samples]
+
+
+def _list_csv_files(folder_path: str):
+    """Returns sorted, case-insensitively deduplicated CSV paths in `folder_path`."""
+    if not os.path.isdir(folder_path):
+        return []
+    file_map = {}
+    for entry in os.listdir(folder_path):
+        if not entry.lower().endswith(".csv"):
+            continue
+        full_path = os.path.join(folder_path, entry)
+        if os.path.isfile(full_path):
+            file_map[os.path.normcase(os.path.abspath(full_path))] = full_path
+    return sorted(file_map.values())
 
 
 def _load_first_valid_demo_df(candidates):
@@ -760,41 +880,69 @@ def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=15.0, dura
       - Stage 2: Seamlessly transitions into an Unauthorized Track U segment without resetting
                  internal smoothing state, matching real-world mid-drive takeover dynamics.
     """
-    if not np.isfinite(duration_auth_sec) or float(duration_auth_sec) < WINDOW_SECONDS:
+    def _parse_finite_float(val, label):
+        if isinstance(val, (bool, np.bool_)) or val is None:
+            raise ValueError(f"{label} must be a finite number; got {val!r}.")
+        try:
+            fval = float(val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{label} must be a finite number; got {val!r}.") from exc
+        if not np.isfinite(fval):
+            raise ValueError(f"{label} must be a finite number; got {val!r}.")
+        return fval
+
+    auth_sec_val = _parse_finite_float(duration_auth_sec, "duration_auth_sec")
+    if auth_sec_val < WINDOW_SECONDS or not np.isfinite(auth_sec_val * SAMPLING_RATE_HZ):
         raise ValueError(
-            f"duration_auth_sec must be finite and >= {WINDOW_SECONDS} s; got {duration_auth_sec}."
+            f"duration_auth_sec must be finite and >= {WINDOW_SECONDS} s "
+            f"(with a finite sample count); got {duration_auth_sec!r}."
         )
-    if not np.isfinite(duration_unauth_sec) or float(duration_unauth_sec) < WINDOW_SECONDS:
+    unauth_sec_val = _parse_finite_float(duration_unauth_sec, "duration_unauth_sec")
+    if unauth_sec_val < WINDOW_SECONDS or not np.isfinite(unauth_sec_val * SAMPLING_RATE_HZ):
         raise ValueError(
-            f"duration_unauth_sec must be finite and >= {WINDOW_SECONDS} s; got {duration_unauth_sec}."
+            f"duration_unauth_sec must be finite and >= {WINDOW_SECONDS} s "
+            f"(with a finite sample count); got {duration_unauth_sec!r}."
         )
-    if not np.isfinite(speed_multiplier) or float(speed_multiplier) <= 0.0:
-        raise ValueError(f"Playback speed multiplier must be a finite positive number; got {speed_multiplier}.")
+    speed_val = _parse_finite_float(speed_multiplier, "speed_multiplier")
+    if speed_val <= 0.0:
+        raise ValueError(f"Playback speed multiplier must be a finite positive number; got {speed_multiplier!r}.")
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     data_dir = os.path.join(script_dir, "Data")
-    escaped_data_dir = glob.escape(data_dir)
 
     # Dynamically discover Track U recordings without hardcoding participant identifiers
-    auth_candidates = sorted(glob.glob(os.path.join(escaped_data_dir, "eval Data", "Authorized_U_data", "*.csv")))
+    auth_candidates = _list_csv_files(os.path.join(data_dir, "eval Data", "Authorized_U_data"))
     unauth_candidates = sorted(
-        glob.glob(os.path.join(escaped_data_dir, "eval Data", "Closed Set", "*.csv"))
-        + glob.glob(os.path.join(escaped_data_dir, "eval Data", "Open Set", "*.csv"))
+        _list_csv_files(os.path.join(data_dir, "eval Data", "Closed Set"))
+        + _list_csv_files(os.path.join(data_dir, "eval Data", "Open Set"))
     )
     df_auth = _load_first_valid_demo_df(auth_candidates)
     df_unauth = _load_first_valid_demo_df(unauth_candidates)
 
     if df_auth is None or df_unauth is None:
-        all_u = sorted(glob.glob(os.path.join(escaped_data_dir, "**", "*TrackU*.csv"), recursive=True))
+        all_u = []
+        if os.path.isdir(data_dir):
+            for root_dir, _, filenames in os.walk(data_dir):
+                for fname in filenames:
+                    low = fname.lower()
+                    if low.endswith(".csv") and "tracku" in low:
+                        all_u.append(os.path.join(root_dir, fname))
+        all_u.sort()
         for candidate_path in all_u:
             if df_auth is not None and df_unauth is not None:
                 break
             try:
-                preview_df = pd.read_csv(candidate_path, nrows=5)
-                preview_df.columns = [c.strip() for c in preview_df.columns]
+                preview_df = pd.read_csv(candidate_path, nrows=5, encoding="utf-8-sig")
+                preview_df.columns = [str(c).strip() for c in preview_df.columns]
+                preview_df = preview_df.loc[:, ~preview_df.columns.duplicated()]
                 if "is_authorized" not in preview_df.columns or preview_df.empty:
                     continue
-                auth_vals = pd.to_numeric(preview_df["is_authorized"], errors="coerce").dropna()
+                auth_vals = (
+                    pd.to_numeric(preview_df["is_authorized"], errors="coerce")
+                    .replace([np.inf, -np.inf], np.nan)
+                    .dropna()
+                )
+                auth_vals = auth_vals[auth_vals.isin([0, 1])]
                 if auth_vals.empty:
                     continue
                 is_auth_val = int(auth_vals.iloc[0])
@@ -815,18 +963,18 @@ def run_handover_demo(engine: DrivePrintLiveEngine, duration_auth_sec=15.0, dura
             f"with at least {WINDOW_SIZE} valid rows in '{data_dir}'."
         )
 
-    n_auth = int(duration_auth_sec * SAMPLING_RATE_HZ)
-    n_unauth = int(duration_unauth_sec * SAMPLING_RATE_HZ)
+    n_auth = int(round(auth_sec_val * SAMPLING_RATE_HZ))
+    n_unauth = int(round(unauth_sec_val * SAMPLING_RATE_HZ))
     slice_auth = _select_first_active_slice(df_auth, n_auth)
     slice_unauth = _select_first_active_slice(df_unauth, n_unauth)
 
     print("=" * 92)
     print("=== DrivePrint Live Simulation: Continuous Biometric Driver Authentication ===")
-    print(f"=== Phase 1 ({duration_auth_sec:.0f}s): Authorized Driver   -> Continuous Verification              ===")
-    print(f"=== Phase 2 ({duration_unauth_sec:.0f}s): Unauthorized Driver -> Unbiased Mid-Drive Takeover Test   ===")
+    print(f"=== Phase 1 ({auth_sec_val:.0f}s): Authorized Driver   -> Continuous Verification              ===")
+    print(f"=== Phase 2 ({unauth_sec_val:.0f}s): Unauthorized Driver -> Unbiased Mid-Drive Takeover Test   ===")
     print("=" * 92)
 
-    sleep_dt = DT / max(float(speed_multiplier), 0.1)
+    sleep_dt = DT / max(speed_val, 0.1)
 
     try:
         print(f"\n{Fore.CYAN}{Style.BRIGHT}>>> [STAGE 1] Authorized driver is driving on Track U...{Style.RESET_ALL}")
@@ -901,10 +1049,10 @@ def main():
 
     # Validate mode-specific arguments before instantiating the GUI HUD window
     if mode == "forza":
-        if not (1 <= int(args.port) <= 65535):
-            raise ValueError(f"UDP port must be between 1 and 65535; got {args.port}.")
+        if isinstance(args.port, (bool, np.bool_)) or not isinstance(args.port, (int, np.integer)) or not (1 <= int(args.port) <= 65535):
+            raise ValueError(f"UDP port must be an integer between 1 and 65535; got {args.port!r}.")
     else:
-        if not np.isfinite(args.speed) or float(args.speed) <= 0.0:
+        if isinstance(args.speed, (bool, np.bool_)) or not np.isfinite(args.speed) or float(args.speed) <= 0.0:
             raise ValueError(f"Playback speed multiplier must be a finite positive number; got {args.speed}.")
 
     bundle = load_or_train_model()

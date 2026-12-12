@@ -9,9 +9,9 @@ for a 10-minute recording session, then computes first-order control derivatives
 
 import os
 import re
-import glob
 import time
 import errno
+import numbers
 import socket
 import struct
 import pandas as pd
@@ -26,6 +26,7 @@ DT = 1.0 / SAMPLING_RATE_HZ
 DURATION_SECONDS = 10 * 60
 TARGET_SAMPLES = DURATION_SECONDS * SAMPLING_RATE_HZ
 MAX_HELD_UDP_TICKS = 2  # Hold at most 2 missed 50 ms ticks (0.10 s) before pausing and rolling back
+MAX_UDP_DRAIN_PACKETS = 256  # Cap per-tick UDP drain loop against local UDP flood livelock
 
 # Supported Forza "Data Out" Dash packet lengths:
 #   - 311 B: Forza Motorsport 7 Dash
@@ -56,6 +57,36 @@ def _is_transient_udp_error(exc: OSError) -> bool:
     return exc.errno in _TRANSIENT_UDP_ERRNOS
 
 
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{d}" for d in "123456789\u00b9\u00b2\u00b3"}
+    | {f"LPT{d}" for d in "123456789\u00b9\u00b2\u00b3"}
+)
+
+
+def _sanitize_driver_name(raw_name: str) -> str:
+    """
+    Validates and sanitizes a driver identifier: rejects non-string inputs and
+    Windows reserved device names (including dotted forms like 'nul.csv' and
+    console devices 'CONIN$'/'CONOUT$'), strips control/BOM/filesystem-unsafe
+    characters, CSV formula prefixes (=, +, -, @), and leading/trailing
+    whitespace or dots, preventing path traversal and CSV injection.
+    """
+    if not isinstance(raw_name, str):
+        return ""
+    cleaned = re.sub(r'[\x00-\x1f\x7f-\x9f\ufeff\\/*?:"<>|,]', "", raw_name)
+    cleaned = re.sub(r"^[\s.=+\-@]+", "", cleaned)
+    cleaned = re.sub(r"[\s.]+$", "", cleaned)[:64]
+    cleaned = re.sub(r"^[\s.=+\-@]+", "", cleaned)
+    cleaned = re.sub(r"[\s.]+$", "", cleaned)
+    if cleaned in ("", ".", ".."):
+        return ""
+    stem = cleaned.split(".", 1)[0].rstrip().upper()
+    if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+        return ""
+    return cleaned
+
+
 def prompt_collection_metadata():
     """
     Interactively prompts the operator for session metadata used to label and route
@@ -65,8 +96,7 @@ def prompt_collection_metadata():
 
     while True:
         raw_name = input("Name: ").strip()
-        # Strip ASCII control characters and filesystem-unsafe characters from the driver identifier
-        driver_name = re.sub(r'[\x00-\x1f\\/*?:"<>|]', "", raw_name).strip()
+        driver_name = _sanitize_driver_name(raw_name)
         if driver_name:
             break
         print("[!] Please enter a valid driver name.")
@@ -114,43 +144,59 @@ def resolve_output_destination(base_data_dir, driver_name, is_auth, track_name, 
       - Unseen impostors (open set)       -> eval Data/Open Set/
     Authorized sessions automatically increment _Run<N> per track across folders.
     """
+    safe_name = _sanitize_driver_name(driver_name)
+    if not safe_name:
+        raise ValueError(f"Invalid driver_name after sanitization: {driver_name!r}.")
+    if isinstance(is_auth, bool) or not isinstance(is_auth, numbers.Integral) or int(is_auth) not in (0, 1):
+        raise ValueError(f"is_auth must be 0 or 1; got {is_auth!r}.")
+    is_auth = int(is_auth)
+    track_upper = str(track_name).strip().upper()
+    if track_upper not in ("A", "B", "U"):
+        raise ValueError(f"track_name must be 'A', 'B', or 'U'; got {track_name!r}.")
+    set_lower = str(set_type).strip().lower()
+    if set_lower not in ("closed", "open"):
+        raise ValueError(f"set_type must be 'closed' or 'open'; got {set_type!r}.")
+
     if is_auth == 1:
-        if track_name == "U":
+        if track_upper == "U":
             target_dir = os.path.join(base_data_dir, "eval Data", "Authorized_U_data")
         else:
             target_dir = os.path.join(base_data_dir, "Training Data")
     else:
-        if set_type == "open":
+        if set_lower == "open":
             target_dir = os.path.join(base_data_dir, "eval Data", "Open Set")
         else:
-            if track_name == "U":
+            if track_upper == "U":
                 target_dir = os.path.join(base_data_dir, "eval Data", "Closed Set")
             else:
                 target_dir = os.path.join(base_data_dir, "Training Data")
 
     os.makedirs(target_dir, exist_ok=True)
+    abs_target_dir = os.path.abspath(target_dir)
 
     if is_auth == 1:
         # Scan all existing CSV files to find the next sequential run number for this track
         pattern = re.compile(
-            rf"^driveprint_{re.escape(driver_name)}_Track{re.escape(track_name)}_Run(\d+)\.csv$",
+            rf"^driveprint_{re.escape(safe_name)}_Track{re.escape(track_upper)}_Run(\d+)\.csv$",
             re.IGNORECASE,
         )
         existing_runs = []
-        escaped_base_dir = glob.escape(base_data_dir)
-        for csv_path in glob.glob(os.path.join(escaped_base_dir, "**", "*.csv"), recursive=True):
-            match = pattern.match(os.path.basename(csv_path))
-            if match:
-                existing_runs.append(int(match.group(1)))
+        for _, _, filenames in os.walk(base_data_dir):
+            for fname in filenames:
+                if not fname.lower().endswith(".csv"):
+                    continue
+                match = pattern.match(fname)
+                if match:
+                    existing_runs.append(int(match.group(1)))
 
         run_num = max(existing_runs, default=0) + 1
-        filepath = os.path.join(target_dir, f"driveprint_{driver_name}_Track{track_name}_Run{run_num}.csv")
+        filepath = os.path.join(target_dir, f"driveprint_{safe_name}_Track{track_upper}_Run{run_num}.csv")
         while os.path.exists(filepath):
             run_num += 1
-            filepath = os.path.join(target_dir, f"driveprint_{driver_name}_Track{track_name}_Run{run_num}.csv")
+            filepath = os.path.join(target_dir, f"driveprint_{safe_name}_Track{track_upper}_Run{run_num}.csv")
     else:
         run_num = 1
-        base_filename = f"driveprint_{driver_name}_Track{track_name}"
+        base_filename = f"driveprint_{safe_name}_Track{track_upper}"
         filepath = os.path.join(target_dir, f"{base_filename}.csv")
         # Increment numeric suffix and run_num if another session shares the same name and track
         suffix = 2
@@ -158,6 +204,9 @@ def resolve_output_destination(base_data_dir, driver_name, is_auth, track_name, 
             filepath = os.path.join(target_dir, f"{base_filename}_{suffix}.csv")
             run_num = suffix
             suffix += 1
+
+    if os.path.commonpath([abs_target_dir, os.path.abspath(filepath)]) != abs_target_dir:
+        raise ValueError(f"Resolved output path escapes target directory: {filepath!r}.")
 
     return filepath, run_num
 
@@ -197,7 +246,11 @@ def record_telemetry():
     the 10-minute timer, pauses cleanly if the Forza menu is opened, and writes the
     resulting time-series dataset with control derivatives to CSV.
     """
-    driver_name, is_auth, track_name, set_type = prompt_collection_metadata()
+    try:
+        driver_name, is_auth, track_name, set_type = prompt_collection_metadata()
+    except (EOFError, KeyboardInterrupt):
+        print("\n[*] Recording cancelled by user.")
+        return
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     base_data_dir = os.path.join(script_dir, "Data")
@@ -214,6 +267,9 @@ def record_telemetry():
             f"Could not bind UDP socket on {UDP_IP}:{UDP_PORT} ({exc}). "
             "Close any running live_guard.py or logger instance using this port."
         ) from exc
+    except Exception:
+        sock.close()
+        raise
     sock.setblocking(False)
 
     data_log = []
@@ -230,24 +286,25 @@ def record_telemetry():
     was_paused = False
     missed_udp_ticks = 0  # Counts consecutive 50 ms ticks without incoming Forza packets
     held_ticks = 0        # Counts uncommitted synthetic held rows appended during a brief dropout
+    last_sample_wall_time = None  # Wall-clock timestamp of last real active sample (detects OS stalls)
     last_controls = (0.0, 0.0, 0.0)
     next_sample_time = time.perf_counter()
 
     try:
-        while len(data_log) < TARGET_SAMPLES:
+        while len(data_log) < TARGET_SAMPLES or held_ticks > 0:
             current_time = time.perf_counter()
-            if current_time < next_sample_time:
+            if current_time + 1e-6 < next_sample_time:
                 time.sleep(min(0.002, max(0.0, next_sample_time - current_time)))
                 continue
 
             # Advance next tick without cumulative timing drift or immediate back-to-back catch-up ticks
             next_sample_time += DT
-            if next_sample_time <= current_time:
+            if next_sample_time <= current_time + 1e-6:
                 next_sample_time = current_time + DT
 
-            # Drain OS UDP socket buffer, retaining only the freshest valid Forza packet
+            # Drain OS UDP socket buffer (bounded against flood livelock), retaining only the freshest valid packet
             latest_data = None
-            while True:
+            for _ in range(MAX_UDP_DRAIN_PACKETS):
                 try:
                     data, _ = sock.recvfrom(4096)
                     if len(data) in VALID_FORZA_SIZES:
@@ -269,34 +326,56 @@ def record_telemetry():
                         del data_log[-held_ticks:]
                         held_ticks = 0
                     was_paused = True
+                    last_sample_wall_time = None
                     continue
 
+                # Scale OS-stall threshold to actual held ticks so 100-199 ms stalls are caught:
+                # 0 held -> 2 * DT (0.10 s), 1 held -> 3 * DT (0.15 s), 2 held -> 4 * DT (0.20 s).
+                wall_gap = (
+                    recording_started
+                    and last_sample_wall_time is not None
+                    and (current_time - last_sample_wall_time) >= (held_ticks + 2) * DT - 1e-6
+                )
+                if wall_gap and held_ticks > 0:
+                    del data_log[-held_ticks:]
                 held_ticks = 0
+                if len(data_log) >= TARGET_SAMPLES:
+                    break
                 if not recording_started:
                     recording_started = True
                     was_paused = False
                     print("[+] Active driving telemetry detected! 10-minute recording started...")
 
                 last_controls = (throttle, brake, steering)
-                is_resumed = was_paused or (prev_missed_ticks >= 2)
+                is_resumed = was_paused or wall_gap or (prev_missed_ticks >= 2)
+                is_held_row = False
+                last_sample_wall_time = current_time
             else:
                 # Before driving begins or while paused in menus, keep waiting
                 if not recording_started or was_paused:
                     continue
                 missed_udp_ticks += 1
+                stall_exceeded = (
+                    last_sample_wall_time is not None
+                    and (current_time - last_sample_wall_time) >= (MAX_HELD_UDP_TICKS + 1) * DT - 1e-6
+                )
                 # Pause cleanly and roll back uncommitted held rows if UDP stream drops beyond brief hold
-                if missed_udp_ticks > MAX_HELD_UDP_TICKS:
+                if missed_udp_ticks > MAX_HELD_UDP_TICKS or stall_exceeded:
                     if held_ticks > 0:
                         del data_log[-held_ticks:]
                         held_ticks = 0
                     missed_udp_ticks = 0
                     was_paused = True
+                    last_sample_wall_time = None
                     print("[!] Forza UDP stream interrupted. Pausing until packets resume...")
+                    continue
+                # Wait for real-packet confirmation when TARGET_SAMPLES is already populated by held rows
+                if len(data_log) >= TARGET_SAMPLES:
                     continue
                 # Hold previous valid sample briefly across a transient 50-100 ms UDP hiccup
                 throttle, brake, steering = last_controls
-                held_ticks += 1
                 is_resumed = False
+                is_held_row = True
 
             sample_idx = len(data_log)
             data_log.append({
@@ -310,6 +389,8 @@ def record_telemetry():
                 "steering": round(steering, 4),
                 "_resumed": is_resumed,
             })
+            if is_held_row:
+                held_ticks += 1
             was_paused = False
 
         if len(data_log) >= TARGET_SAMPLES:
@@ -320,9 +401,17 @@ def record_telemetry():
             del data_log[-held_ticks:]
             held_ticks = 0
         print("\n[!] Recording manually interrupted by user.")
+    except BaseException:
+        if held_ticks > 0:
+            del data_log[-held_ticks:]
+            held_ticks = 0
+        raise
 
     finally:
         sock.close()
+        if held_ticks > 0:
+            del data_log[-held_ticks:]
+            held_ticks = 0
 
         if len(data_log) > 0:
             df = pd.DataFrame(data_log)
