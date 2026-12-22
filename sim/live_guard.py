@@ -416,6 +416,8 @@ class DrivePrintLiveEngine:
         self.prob_history = deque(maxlen=4)
         self.samples_since_eval = 0
         self.unauth_counter = 0
+        self.in_alarm = False
+        self._alarm_ticks = 0
 
         self.prev_th = 0.0
         self.prev_st = 0.0
@@ -499,13 +501,15 @@ class DrivePrintLiveEngine:
                 and (np.max(np.abs(win_arr[:, 4])) < 0.05)
             )
             if is_idle_controls:
-                self.unauth_counter = 0
+                # Clear 4-window smoother across stops while FREEZING anomaly counter & alarm latch
+                # so brief parked pauses cannot reset an impostor's accumulated state (matches DrivePrintTinyML.h)
                 self.prob_history.clear()
+                self._alarm_ticks = 0
                 state = "IDLE"
                 self.print_terminal_status(state)
                 if self.hud:
                     self.hud.update_view(state)
-                return state, 0.5, 0
+                return state, 0.5, self.unauth_counter
 
             feats = extract_single_window_features(win_arr)
             if not np.all(np.isfinite(feats)):
@@ -529,28 +533,35 @@ class DrivePrintLiveEngine:
             self.prob_history.append(raw_prob)
             smooth_prob = float(np.mean(self.prob_history))
 
-            # Consecutive-window alarm streak with clamped unlock hysteresis (+0.10, max 0.95)
+            # Symmetric decaying anomaly counter [0, K] with clamped unlock hysteresis (+0.10, max 0.95)
             unlock_th = (
                 max(self.threshold, min(self.threshold + 0.10, 0.95))
-                if self.unauth_counter >= ALARM_CONSECUTIVE_WINDOWS
+                if self.in_alarm
                 else self.threshold
             )
-            if smooth_prob >= unlock_th:
-                self.unauth_counter = 0
-                state = "AUTHORIZED"
-            else:
-                self.unauth_counter += 1
+            if smooth_prob < unlock_th:
+                if self.unauth_counter < ALARM_CONSECUTIVE_WINDOWS:
+                    self.unauth_counter += 1
                 if self.unauth_counter >= ALARM_CONSECUTIVE_WINDOWS:
-                    state = "ALARM"
-                else:
-                    state = "AUTHORIZED"
+                    self.in_alarm = True
+            else:
+                if self.unauth_counter > 0:
+                    self.unauth_counter -= 1
+                if self.in_alarm and self.unauth_counter == 0:
+                    self.in_alarm = False
+
+            state = "ALARM" if self.in_alarm else "AUTHORIZED"
+            if self.in_alarm:
+                self._alarm_ticks += 1
+            else:
+                self._alarm_ticks = 0
 
             self.print_terminal_status(state)
             if self.hud:
                 self.hud.update_view(state)
 
-            # Trigger audible alert once every 8 consecutive unauthorized strides
-            if self.enable_sound and state == "ALARM" and (self.unauth_counter % ALARM_CONSECUTIVE_WINDOWS == 0):
+            # Trigger audible alert immediately at alarm onset and every 8 active alarm strides (4.0 s)
+            if self.enable_sound and state == "ALARM" and ((self._alarm_ticks - 1) % ALARM_CONSECUTIVE_WINDOWS == 0):
                 trigger_alarm_beep(async_beep=True)
 
             return state, smooth_prob, self.unauth_counter
@@ -560,11 +571,13 @@ class DrivePrintLiveEngine:
         return None
 
     def reset_idle(self):
-        """Clears sliding buffers, derivative history, and alarm streaks on UDP stream loss."""
+        """Clears sliding buffers, derivative history, and alarm state on UDP stream loss."""
         self.buffer.clear()
         self.prob_history.clear()
         self.samples_since_eval = 0
         self.unauth_counter = 0
+        self.in_alarm = False
+        self._alarm_ticks = 0
         self.prev_th = 0.0
         self.prev_st = 0.0
         self.has_prev = False

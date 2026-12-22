@@ -8,7 +8,7 @@ constexpr const char* AUTHORIZED_DRIVER = "Owner";
 constexpr int INPUT_DIM  = 16;
 constexpr int HIDDEN1_DIM = 32;
 constexpr int HIDDEN2_DIM = 16;
-constexpr float CALIBRATED_THRESHOLD = 0.480000f;
+constexpr float CALIBRATED_THRESHOLD = 0.430000f;
 constexpr float SINGLE_WINDOW_THRESHOLD = 0.760000f;
 
 constexpr float SCALER_MEAN[16] = {

@@ -6,11 +6,12 @@
  *
  * Mirrors `sim/train_model.py` and `sim/live_guard.py` 1-to-1:
  *  - 40-sample (2.0s @ 20 Hz) circular sliding buffer, evaluated every 10 samples (0.5s).
- *  - Stationary / IDLE window detection (resets alarm streak when the vehicle is parked).
+ *  - Stationary / IDLE window detection (clears 4-window smoother while freezing anomaly
+ *    counter and alarm latch so brief parked pauses cannot evade detection).
  *  - Exact extraction of 16 track-invariant behavioral control features (population std
  *    and NumPy-equivalent linear-interpolated 90th percentile).
  *  - Single-precision StandardScaler + 2-hidden-layer MLP (16 -> 32 -> 16 -> 1) forward pass.
- *  - Rolling probability smoothing and consecutive-window alarm trigger with hysteresis.
+ *  - Rolling probability smoothing and symmetric decaying anomaly counter [0, K] with hysteresis.
  */
 
 #include <cmath>
@@ -90,6 +91,7 @@ public:
         probHead_ = 0;
         probCount_ = 0;
         unauthStreak_ = 0;
+        inAlarm_ = false;
         lastRawProb_ = 0.5f;
         lastSmoothProb_ = 0.5f;
         currentState_ = GuardState::IDLE;
@@ -163,15 +165,16 @@ public:
             if (absDst > maxAbsDst) maxAbsDst = absDst;
         }
 
-        // 1. Stationary / IDLE check across the 2.0s window (identical to Python pipeline)
+        // 1. Stationary / IDLE check across the 2.0s window (identical to Python pipeline):
+        //    clears the 4-window smoother across stops while FREEZING unauthStreak_ and inAlarm_
+        //    so brief parked pauses cannot reset an impostor's accumulated anomaly state.
         if (maxTh < 0.02f && maxBr < 0.02f && maxAbsSt < 0.03f && maxAbsDst < 0.05f) {
-            unauthStreak_ = 0;
             probHead_ = 0;
             probCount_ = 0;
             currentState_ = GuardState::IDLE;
             lastRawProb_ = 0.5f;
             lastSmoothProb_ = 0.5f;
-            return {true, currentState_, 0.5f, 0.5f, 0};
+            return {true, currentState_, 0.5f, 0.5f, unauthStreak_};
         }
 
         // 2. Extract the 16 track-invariant behavioral control features
@@ -193,24 +196,27 @@ public:
         }
         const float smoothProb = sumProb / static_cast<float>(probCount_);
 
-        // 5. Consecutive-window alarm decision with clamped unlock hysteresis (+0.10, max 0.95)
-        const float activeThreshold = (unauthStreak_ >= GUARD_ALARM_CONSECUTIVE_WINDOWS)
+        // 5. Symmetric decaying anomaly counter [0, K] with clamped unlock hysteresis (+0.10, max 0.95)
+        const float activeThreshold = inAlarm_
             ? fmaxf(threshold_, fminf(threshold_ + 0.10f, 0.95f))
             : threshold_;
 
-        if (smoothProb >= activeThreshold) {
-            unauthStreak_ = 0;
-            currentState_ = GuardState::AUTHORIZED;
-        } else {
-            if (unauthStreak_ < UINT32_MAX) {
+        if (smoothProb < activeThreshold) {
+            if (unauthStreak_ < GUARD_ALARM_CONSECUTIVE_WINDOWS) {
                 unauthStreak_++;
             }
             if (unauthStreak_ >= GUARD_ALARM_CONSECUTIVE_WINDOWS) {
-                currentState_ = GuardState::ALARM;
-            } else {
-                currentState_ = GuardState::AUTHORIZED;
+                inAlarm_ = true;
+            }
+        } else {
+            if (unauthStreak_ > 0U) {
+                unauthStreak_--;
+            }
+            if (inAlarm_ && unauthStreak_ == 0U) {
+                inAlarm_ = false;
             }
         }
+        currentState_ = inAlarm_ ? GuardState::ALARM : GuardState::AUTHORIZED;
 
         lastRawProb_ = rawProb;
         lastSmoothProb_ = smoothProb;
@@ -232,6 +238,7 @@ private:
     float lastSmoothProb_ = 0.5f;
     uint32_t unauthStreak_ = 0;
     GuardState currentState_ = GuardState::IDLE;
+    bool inAlarm_ = false;  // Occupies existing struct tail padding (sizeof remains 856 B)
 
     /**
      * @brief Computes the arithmetic mean over `n` float32 samples.

@@ -32,6 +32,24 @@
 #include <sys/stat.h>
 #else
 #include "DrivePrintTinyML.h"
+#ifdef DRIVEPRINT_BENCHMARK_MODE
+#include <esp_heap_caps.h>
+#include <esp_timer.h>
+#ifndef BENCH_TARGET_WINDOWS
+#define BENCH_TARGET_WINDOWS 120U
+#endif
+#ifndef BENCH_BUZZER_STRESS_WINDOWS
+#define BENCH_BUZZER_STRESS_WINDOWS 20U
+#endif
+static_assert(BENCH_TARGET_WINDOWS >= 10U && BENCH_TARGET_WINDOWS <= 1200U,
+              "BENCH_TARGET_WINDOWS must lie within [10, 1200].");
+static_assert(BENCH_BUZZER_STRESS_WINDOWS <= BENCH_TARGET_WINDOWS,
+              "BENCH_BUZZER_STRESS_WINDOWS cannot exceed BENCH_TARGET_WINDOWS.");
+#endif
+#endif
+
+#if defined(DRIVEPRINT_BENCHMARK_MODE) && DATA_COLLECTION_MODE
+#error "DRIVEPRINT_BENCHMARK_MODE requires DATA_COLLECTION_MODE == false."
 #endif
 
 namespace {
@@ -347,6 +365,212 @@ DrivePrintBiometricGuard biometricGuard;
 bool hasPreviousSample = false;
 bool previousTriangle = false;
 
+#ifdef DRIVEPRINT_BENCHMARK_MODE
+constexpr size_t kBenchScalerBytes =
+    sizeof(DrivePrintWeights::SCALER_MEAN) + sizeof(DrivePrintWeights::SCALER_SCALE);
+constexpr size_t kBenchMlpBytes =
+    sizeof(DrivePrintWeights::WEIGHTS_L1) + sizeof(DrivePrintWeights::BIASES_L1) +
+    sizeof(DrivePrintWeights::WEIGHTS_L2) + sizeof(DrivePrintWeights::BIASES_L2) +
+    sizeof(DrivePrintWeights::WEIGHTS_OUT) + sizeof(DrivePrintWeights::BIASES_OUT);
+constexpr size_t kBenchTotalModelBytes = kBenchScalerBytes + kBenchMlpBytes;
+constexpr size_t kBenchScalerParams = kBenchScalerBytes / sizeof(float);
+constexpr size_t kBenchMlpParams = kBenchMlpBytes / sizeof(float);
+constexpr size_t kBenchTotalModelParams = kBenchTotalModelBytes / sizeof(float);
+
+uint32_t benchLatUs[BENCH_TARGET_WINDOWS] = {};
+uint32_t benchSramBytes[BENCH_TARGET_WINDOWS] = {};
+bool benchBuzzActive[BENCH_TARGET_WINDOWS] = {};
+uint32_t benchActiveCount = 0;
+uint32_t benchIdleSkipped = 0;
+uint32_t benchAlarmWindows = 0;
+uint32_t benchNonEvalCount = 0;
+uint64_t benchNonEvalSumUs = 0;
+uint32_t benchNonEvalMaxUs = 0;
+uint32_t benchTickCount = 0;
+uint64_t benchTickAbsErrSumUs = 0;
+uint32_t benchTickMaxAbsErrUs = 0;
+int64_t benchPrevTickUs = 0;
+uint32_t benchInitFreeSramBytes = 0;
+bool benchDone = false;
+
+inline uint32_t benchFreeInternalSramBytes() {
+    return static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+
+inline uint32_t benchMinFreeInternalSramBytes() {
+    return static_cast<uint32_t>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+
+inline uint32_t benchLargestInternalBlockBytes() {
+    return static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+
+inline uint32_t benchFreePsramBytes() {
+    return static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
+double benchLinearPercentile(const uint32_t* sortedVals, uint32_t n, double pct) {
+    if (n == 0U) return 0.0;
+    if (n == 1U) return static_cast<double>(sortedVals[0]);
+    const double pos = (pct / 100.0) * static_cast<double>(n - 1U);
+    const uint32_t lo = static_cast<uint32_t>(pos);
+    const uint32_t hi = (lo + 1U < n) ? (lo + 1U) : lo;
+    const double frac = pos - static_cast<double>(lo);
+    return static_cast<double>(sortedVals[lo]) +
+           frac * (static_cast<double>(sortedVals[hi]) - static_cast<double>(sortedVals[lo]));
+}
+
+void resetBenchmarkRun() {
+    benchActiveCount = 0;
+    benchIdleSkipped = 0;
+    benchAlarmWindows = 0;
+    benchNonEvalCount = 0;
+    benchNonEvalSumUs = 0;
+    benchNonEvalMaxUs = 0;
+    benchTickCount = 0;
+    benchTickAbsErrSumUs = 0;
+    benchTickMaxAbsErrUs = 0;
+    benchPrevTickUs = 0;
+    benchDone = false;
+}
+
+void printBenchmarkReport() {
+    const uint32_t n = benchActiveCount;
+    if (n == 0U) return;
+
+    uint32_t sortedLat[BENCH_TARGET_WINDOWS];
+    double sumUs = 0.0;
+    double sumSramB = 0.0;
+    uint32_t minSramB = benchSramBytes[0];
+    uint32_t maxSramB = benchSramBytes[0];
+
+    uint32_t buzzOffCount = 0;
+    double buzzOffSumUs = 0.0;
+    uint32_t buzzOnCount = 0;
+    double buzzOnSumUs = 0.0;
+
+    for (uint32_t i = 0; i < n; i++) {
+        sortedLat[i] = benchLatUs[i];
+        sumUs += static_cast<double>(benchLatUs[i]);
+        sumSramB += static_cast<double>(benchSramBytes[i]);
+        if (benchSramBytes[i] < minSramB) minSramB = benchSramBytes[i];
+        if (benchSramBytes[i] > maxSramB) maxSramB = benchSramBytes[i];
+        if (benchBuzzActive[i]) {
+            buzzOnCount++;
+            buzzOnSumUs += static_cast<double>(benchLatUs[i]);
+        } else {
+            buzzOffCount++;
+            buzzOffSumUs += static_cast<double>(benchLatUs[i]);
+        }
+    }
+    std::sort(sortedLat, sortedLat + n);
+
+    const double meanUs = sumUs / static_cast<double>(n);
+    double sqDiff = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        const double d = static_cast<double>(benchLatUs[i]) - meanUs;
+        sqDiff += d * d;
+    }
+    const double stdUs = sqrt(sqDiff / static_cast<double>(n));
+    const double minUs = static_cast<double>(sortedLat[0]);
+    const double p50Us = benchLinearPercentile(sortedLat, n, 50.0);
+    const double p95Us = benchLinearPercentile(sortedLat, n, 95.0);
+    const double p99Us = benchLinearPercentile(sortedLat, n, 99.0);
+    const double maxUs = static_cast<double>(sortedLat[n - 1U]);
+
+    const double meanNonEvalUs = (benchNonEvalCount > 0U)
+        ? (static_cast<double>(benchNonEvalSumUs) / static_cast<double>(benchNonEvalCount))
+        : 0.0;
+    const double meanTickErrUs = (benchTickCount > 0U)
+        ? (static_cast<double>(benchTickAbsErrSumUs) / static_cast<double>(benchTickCount))
+        : 0.0;
+
+    const double meanSramKiB = (sumSramB / static_cast<double>(n)) / 1024.0;
+    const double minSramKiB = static_cast<double>(minSramB) / 1024.0;
+    const double lowWaterKiB = static_cast<double>(benchMinFreeInternalSramBytes()) / 1024.0;
+    const double largestBlkKiB = static_cast<double>(benchLargestInternalBlockBytes()) / 1024.0;
+    const double psramKiB = static_cast<double>(benchFreePsramBytes()) / 1024.0;
+
+    const uint32_t win1Sram = benchSramBytes[0];
+    const uint32_t win5Idx = (n >= 5U) ? 4U : 0U;
+    const uint32_t win5Sram = benchSramBytes[win5Idx];
+    const uint32_t lastSram = benchSramBytes[n - 1U];
+    const int32_t driftWin1 = static_cast<int32_t>(lastSram) - static_cast<int32_t>(win1Sram);
+    const int32_t driftWin5 = static_cast<int32_t>(lastSram) - static_cast<int32_t>(win5Sram);
+
+    Serial.println("\n================ BENCHMARK_REPORT_BEGIN ================");
+    Serial.printf("Report Tag              : PRODUCTION_EXACT_%lu_ACTIVE_WINDOWS\n", static_cast<unsigned long>(n));
+    Serial.printf("CPU Clock               : %lu MHz\n", static_cast<unsigned long>(getCpuFrequencyMhz()));
+    Serial.printf("Reset Reason            : %s\n", resetReasonToString(esp_reset_reason()));
+    Serial.printf("Guard Threshold (tau*)  : %.2f (Unlock Hysteresis: %.2f, Counter: [0..%u])\n",
+                  biometricGuard.threshold(),
+                  fmaxf(biometricGuard.threshold(), fminf(biometricGuard.threshold() + 0.10f, 0.95f)),
+                  GUARD_ALARM_CONSECUTIVE_WINDOWS);
+    Serial.printf("Active Windows Measured : %lu (IDLE skipped: %lu, Guard ALARM windows: %lu)\n",
+                  static_cast<unsigned long>(n),
+                  static_cast<unsigned long>(benchIdleSkipped),
+                  static_cast<unsigned long>(benchAlarmWindows));
+    Serial.println("--------------------------------------------------------");
+    Serial.println("1) Full-Window Processing Latency (Features + Scaling + MLP + Smoothing):");
+    Serial.printf("   Mean                 : %.3f ms (%.1f us)  [Target < 5.0 ms]\n", meanUs / 1000.0, meanUs);
+    Serial.printf("   Std Dev (pop)        : %.3f ms (%.1f us)\n", stdUs / 1000.0, stdUs);
+    Serial.printf("   Min / Median (P50)   : %.3f ms (%.0f us) / %.3f ms (%.1f us)\n",
+                  minUs / 1000.0, minUs, p50Us / 1000.0, p50Us);
+    Serial.printf("   P95 / P99 / Max      : %.3f ms (%.1f us) / %.3f ms (%.1f us) / %.3f ms (%.0f us)\n",
+                  p95Us / 1000.0, p95Us, p99Us / 1000.0, p99Us, maxUs / 1000.0, maxUs);
+    if (buzzOffCount > 0U) {
+        Serial.printf("   Buzzer OFF Mean      : %.3f ms (%.1f us, N=%lu)\n",
+                      (buzzOffSumUs / buzzOffCount) / 1000.0, buzzOffSumUs / buzzOffCount,
+                      static_cast<unsigned long>(buzzOffCount));
+    }
+    if (buzzOnCount > 0U) {
+        Serial.printf("   Buzzer ON  Mean      : %.3f ms (%.1f us, N=%lu, Core 0 safeBeep active)\n",
+                      (buzzOnSumUs / buzzOnCount) / 1000.0, buzzOnSumUs / buzzOnCount,
+                      static_cast<unsigned long>(buzzOnCount));
+    }
+    Serial.printf("   Non-eval 20Hz Push   : mean %.1f us, max %lu us (N=%lu)\n",
+                  meanNonEvalUs, static_cast<unsigned long>(benchNonEvalMaxUs),
+                  static_cast<unsigned long>(benchNonEvalCount));
+    Serial.printf("   20Hz Tick Jitter     : mean |err| %.1f us, max |err| %lu us (N=%lu)\n",
+                  meanTickErrUs, static_cast<unsigned long>(benchTickMaxAbsErrUs),
+                  static_cast<unsigned long>(benchTickCount));
+    Serial.println("--------------------------------------------------------");
+    Serial.println("2) Free Internal SRAM (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT):");
+    Serial.printf("   Pre-BT Init SRAM     : %.1f KiB (%lu B)\n",
+                  static_cast<double>(benchInitFreeSramBytes) / 1024.0,
+                  static_cast<unsigned long>(benchInitFreeSramBytes));
+    Serial.printf("   Mean Free SRAM       : %.1f KiB  [Target > 50.0 KiB]\n", meanSramKiB);
+    Serial.printf("   Min Free SRAM (run)  : %.1f KiB (%lu B; boot low-water: %.1f KiB)\n",
+                  minSramKiB, static_cast<unsigned long>(minSramB), lowWaterKiB);
+    Serial.printf("   Largest Free Block   : %.1f KiB | Free PSRAM: %.1f KiB\n", largestBlkKiB, psramKiB);
+    Serial.println("--------------------------------------------------------");
+    Serial.println("3) Model & Scaler Flash Footprint (DrivePrintModelWeights.h):");
+    Serial.printf("   Scaler Parameters    : %lu float32 = %lu B\n",
+                  static_cast<unsigned long>(kBenchScalerParams),
+                  static_cast<unsigned long>(kBenchScalerBytes));
+    Serial.printf("   MLP Parameters       : %lu float32 = %lu B\n",
+                  static_cast<unsigned long>(kBenchMlpParams),
+                  static_cast<unsigned long>(kBenchMlpBytes));
+    Serial.printf("   Total Model + Scaler : %lu float32 = %lu B (%.2f KiB)  [Target < 32.0 KiB]\n",
+                  static_cast<unsigned long>(kBenchTotalModelParams),
+                  static_cast<unsigned long>(kBenchTotalModelBytes),
+                  static_cast<double>(kBenchTotalModelBytes) / 1024.0);
+    Serial.println("--------------------------------------------------------");
+    Serial.println("4) Steady-State Heap Drift & Static Engine Object:");
+    Serial.printf("   Static Guard Object  : %lu B (sizeof(DrivePrintBiometricGuard))\n",
+                  static_cast<unsigned long>(sizeof(DrivePrintBiometricGuard)));
+    Serial.printf("   Heap Win#1 -> Last   : %ld B (%lu -> %lu B)\n",
+                  static_cast<long>(driftWin1),
+                  static_cast<unsigned long>(win1Sram),
+                  static_cast<unsigned long>(lastSram));
+    Serial.printf("   Heap Win#5 -> Last   : %ld B (%lu -> %lu B)  [Target: 0 B]\n",
+                  static_cast<long>(driftWin5),
+                  static_cast<unsigned long>(win5Sram),
+                  static_cast<unsigned long>(lastSram));
+    Serial.println("================= BENCHMARK_REPORT_END =================\n");
+}
+#endif
+
 /**
  * @brief Detects any Core 0 Bluetooth reconnect event (including brief disconnect/reconnect
  *        cycles completed while Core 1 was blocked) and resets Guard Mode state cleanly.
@@ -361,6 +585,9 @@ bool consumePs5ReconnectEvent() {
     biometricGuard.reset();
     hasPreviousSample = false;
     previousTriangle = false;
+#ifdef DRIVEPRINT_BENCHMARK_MODE
+    benchPrevTickUs = 0;
+#endif
     return true;
 }
 
@@ -379,6 +606,9 @@ void tickLiveGuard20Hz() {
         hasPreviousSample = false;
         previousTriangle = false;
         biometricGuard.reset();
+#ifdef DRIVEPRINT_BENCHMARK_MODE
+        benchPrevTickUs = 0;
+#endif
         return;
     }
 
@@ -392,6 +622,9 @@ void tickLiveGuard20Hz() {
         hasPreviousSample = false;
         previousTriangle = false;
         biometricGuard.reset();
+#ifdef DRIVEPRINT_BENCHMARK_MODE
+        benchPrevTickUs = 0;
+#endif
         return;
     }
 
@@ -402,7 +635,12 @@ void tickLiveGuard20Hz() {
         biometricGuard.reset();
         g_alarmBuzzing.store(false, std::memory_order_relaxed);
         hasPreviousSample = false;
+#ifdef DRIVEPRINT_BENCHMARK_MODE
+        resetBenchmarkRun();
+        Serial.println("[BENCH] Manual reset via Triangle button — restarting benchmark capture.");
+#else
         Serial.println("[GUARD] Manual state reset via Triangle button.");
+#endif
     }
     previousTriangle = triangle;
 
@@ -419,6 +657,89 @@ void tickLiveGuard20Hz() {
     previousNormThrottle = normThrottle;
     previousNormSteering = normSteering;
 
+#ifdef DRIVEPRINT_BENCHMARK_MODE
+    const int64_t tickNowUs = esp_timer_get_time();
+    if (!benchDone && benchPrevTickUs > 0) {
+        const int64_t tickDtUs = tickNowUs - benchPrevTickUs;
+        const int64_t expectedTickUs = static_cast<int64_t>(SAMPLE_INTERVAL_MS) * 1000LL;
+        const uint32_t absErrUs = static_cast<uint32_t>(tickDtUs >= expectedTickUs
+            ? (tickDtUs - expectedTickUs)
+            : (expectedTickUs - tickDtUs));
+        benchTickCount++;
+        benchTickAbsErrSumUs += absErrUs;
+        if (absErrUs > benchTickMaxAbsErrUs) {
+            benchTickMaxAbsErrUs = absErrUs;
+        }
+    }
+    benchPrevTickUs = tickNowUs;
+
+    const bool benchStressPhase =
+        (!benchDone) &&
+        (BENCH_BUZZER_STRESS_WINDOWS > 0U) &&
+        (benchActiveCount >= (BENCH_TARGET_WINDOWS - BENCH_BUZZER_STRESS_WINDOWS));
+    if (benchStressPhase) {
+        // Pre-engage Core 0 safeBeep() task so active inference runs under concurrent buzzer load
+        g_alarmBuzzing.store(true, std::memory_order_relaxed);
+    }
+
+    const int64_t evalStartUs = esp_timer_get_time();
+    const GuardEvaluationResult res = biometricGuard.pushSample(
+        normThrottle, normBrake, normSteering, dThrottle, dSteering);
+    const uint32_t evalLatUs = static_cast<uint32_t>(esp_timer_get_time() - evalStartUs);
+    const uint32_t freeSramNowB = benchFreeInternalSramBytes();
+
+    const bool alarmActive = (res.state == GuardState::ALARM);
+    const bool effectiveBuzz = alarmActive || benchStressPhase;
+    g_alarmBuzzing.store(effectiveBuzz, std::memory_order_relaxed);
+
+    // Actuate steering & ESC (motor output disabled by default in esp32-wrover-bench for desk safety)
+    driveVehicleActuators(normThrottle, normBrake, normSteering,
+                          alarmActive && GUARD_DISABLE_MOTOR_ON_ALARM);
+
+    if (!benchDone) {
+        if (!res.evaluated) {
+            benchNonEvalCount++;
+            benchNonEvalSumUs += evalLatUs;
+            if (evalLatUs > benchNonEvalMaxUs) {
+                benchNonEvalMaxUs = evalLatUs;
+            }
+        } else if (res.state == GuardState::IDLE) {
+            benchIdleSkipped++;
+        } else if (benchActiveCount < BENCH_TARGET_WINDOWS) {
+            benchLatUs[benchActiveCount] = evalLatUs;
+            benchSramBytes[benchActiveCount] = freeSramNowB;
+            benchBuzzActive[benchActiveCount] = effectiveBuzz;
+            if (alarmActive) {
+                benchAlarmWindows++;
+            }
+            benchActiveCount++;
+
+            const char* stateShort = alarmActive ? "ALARM" : "AUTHORIZED";
+            Serial.printf(
+                "[WIN %03lu/%03u] Lat: %.3f ms (%lu us) | %-10s | SmoothP: %.2f (Raw: %.2f) | Streak: %lu/%u | SRAM: %lu B (%.1f KiB) | Buzzer: %s | Phase: %s\n",
+                static_cast<unsigned long>(benchActiveCount),
+                BENCH_TARGET_WINDOWS,
+                static_cast<double>(evalLatUs) / 1000.0,
+                static_cast<unsigned long>(evalLatUs),
+                stateShort,
+                res.smoothProb,
+                res.rawProb,
+                static_cast<unsigned long>(res.unauthStreak),
+                GUARD_ALARM_CONSECUTIVE_WINDOWS,
+                static_cast<unsigned long>(freeSramNowB),
+                static_cast<double>(freeSramNowB) / 1024.0,
+                effectiveBuzz ? "ON" : "OFF",
+                benchStressPhase ? "BUZZ_LOAD" : "LIVE");
+
+            if (benchActiveCount >= BENCH_TARGET_WINDOWS) {
+                benchDone = true;
+                g_alarmBuzzing.store(false, std::memory_order_relaxed);
+                printBenchmarkReport();
+                Serial.println("[BENCH] Complete! Press TRIANGLE on PS5 to run another capture, or unplug safely.");
+            }
+        }
+    }
+#else
     // Push 20 Hz sample into TinyML circular window (evaluates every 0.5s = 10 samples)
     const GuardEvaluationResult res = biometricGuard.pushSample(
         normThrottle, normBrake, normSteering, dThrottle, dSteering);
@@ -444,6 +765,7 @@ void tickLiveGuard20Hz() {
                       GUARD_ALARM_CONSECUTIVE_WINDOWS,
                       alarmActive ? "ON (BUZZING)" : "OFF");
     }
+#endif
 }
 
 #else
@@ -1118,6 +1440,30 @@ void setup() {
                   GUARD_ALARM_CONSECUTIVE_WINDOWS * 0.5f);
     Serial.printf("  - Motor Lock on Alarm   : %s\n",
                   GUARD_DISABLE_MOTOR_ON_ALARM ? "ENABLED" : "DISABLED (Buzzer Only)");
+#ifdef DRIVEPRINT_BENCHMARK_MODE
+    benchInitFreeSramBytes = benchFreeInternalSramBytes();
+    resetBenchmarkRun();
+    Serial.println("\n================================================================");
+    Serial.println("=== DrivePrint ESP32-WROVER Production-Exact Benchmark Mode ===");
+    Serial.println("================================================================");
+    Serial.printf("[BENCH] CPU Clock        : %lu MHz\n", static_cast<unsigned long>(getCpuFrequencyMhz()));
+    Serial.printf("[BENCH] Target Windows   : %u active windows (%.1f s; last %u with Core 0 safeBeep ON)\n",
+                  BENCH_TARGET_WINDOWS,
+                  BENCH_TARGET_WINDOWS * 0.5f,
+                  BENCH_BUZZER_STRESS_WINDOWS);
+    Serial.printf("[BENCH] Model Footprint  : %lu params (%lu Scaler + %lu MLP) = %lu B (%.2f KiB)\n",
+                  static_cast<unsigned long>(kBenchTotalModelParams),
+                  static_cast<unsigned long>(kBenchScalerParams),
+                  static_cast<unsigned long>(kBenchMlpParams),
+                  static_cast<unsigned long>(kBenchTotalModelBytes),
+                  static_cast<double>(kBenchTotalModelBytes) / 1024.0);
+    Serial.printf("[BENCH] Static Guard Obj : %lu B\n", static_cast<unsigned long>(sizeof(DrivePrintBiometricGuard)));
+    Serial.printf("[BENCH] Free SRAM (init) : %.1f KiB (%lu B)\n",
+                  static_cast<double>(benchInitFreeSramBytes) / 1024.0,
+                  static_cast<unsigned long>(benchInitFreeSramBytes));
+    Serial.printf("[BENCH] Motor Output     : %s\n", ENABLE_MOTOR_OUTPUT ? "ENABLED" : "DISABLED (Desk Safe)");
+    Serial.println("[BENCH] Turn on your PS5 DualSense controller and move sticks/triggers continuously!");
+#endif
 #else
     if (!SD_MMC.begin(SD_MOUNT_POINT, true, false)) {
         Serial.println("[SD] ERROR: Failed to mount MicroSD card!");
