@@ -153,6 +153,12 @@
 #define ESC_FAILSAFE_US                  ESC_NEUTRAL_US
 #endif
 
+// Flip physical ESC drive PWM polarity so R2 drives forward and L2 brakes/reverses
+// on reversed motor/ESC wiring, without altering normalized biometric telemetry.
+#ifndef ESC_INVERT_DIRECTION
+#define ESC_INVERT_DIRECTION             true
+#endif
+
 #ifndef ENABLE_MOTOR_OUTPUT
 #define ENABLE_MOTOR_OUTPUT              true
 #endif

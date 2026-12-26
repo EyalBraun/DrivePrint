@@ -10,6 +10,16 @@ sim/Data/
 firmware/Data/
 *.csv
 
+# Local Guard Mode SD logs, animation scripts, and exported media
+firmware/GuardLogs/
+*.gif
+*.mp4
+
+# Local benchmark tooling, results, and internal test suites
+firmware/benchmark_esp32.py
+results/
+tests/
+
 # Generated model bundles and figure artifacts
 *.pkl
 *.joblib
